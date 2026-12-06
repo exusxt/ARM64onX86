@@ -4,7 +4,7 @@
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import { createWriteStream, existsSync, mkdirSync, statSync, type WriteStream } from 'node:fs'
 import { copyFile, readFile, mkdir } from 'node:fs/promises'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import type { AppConfig, DownloadEvent, DownloadJobId, HostInfo, LogEntry, OpResult, RunningVm, SetupEvent, StartResult, VmConfig, VmRuntimeEvent, VncInput } from '../shared/types'
 import { Store, defaultVm, ensureCredentials } from './vms'
 import { QemuManager, accelArg, createDisk, createVhdx, detectQemu, effectiveFirmware, gatherHostInfo, inspectBootArch } from './qemu'
@@ -25,6 +25,15 @@ function formatSize(bytes: number): string {
   if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GB`
   if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(0)} MB`
   return `${bytes} B`
+}
+
+/** Rough human-readable duration for download ETAs (e.g. "9 min"). */
+function formatEta(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return 'a moment'
+  if (seconds < 60) return `${Math.max(1, Math.round(seconds))} s`
+  const minutes = Math.round(seconds / 60)
+  if (minutes < 60) return `${minutes} min`
+  return `${Math.floor(minutes / 60)} h ${minutes % 60} min`
 }
 
 /** Returns a start failure, persisting the reason to the log so it can be
@@ -94,18 +103,41 @@ async function currentIsoPath(cfg: AppConfig): Promise<string | null> {
   return null
 }
 
-/** Resolves and runs one download job, mirroring its progress into setup events. */
+/** Resolves and runs one download job, mirroring its progress into setup events so
+ *  the automatic setup shows readable text (bytes, speed, ETA), not just a bar. */
 async function runDownloadJob(job: DownloadJobId): Promise<OpResult> {
   const phase = job === 'qemu' ? 'qemu' : 'iso'
+  const title = job === 'qemu' ? 'QEMU for Windows' : 'Windows 11 ARM64 ISO'
+  let lastBytes = 0
+  let lastAt = Date.now()
   const onEvent = (ev: DownloadEvent): void => {
     if (ev.id !== job) return
     const total = ev.totalBytes ?? 0
-    emitSetup({
-      phase,
-      message: ev.message || 'Downloading…',
-      progress: total > 0 ? Math.min(1, (ev.receivedBytes ?? 0) / total) : null,
-      vmId: null
-    })
+    const received = ev.receivedBytes ?? 0
+    let message = ev.message || `Working on ${title}…`
+    let detail: string | undefined
+    if (ev.phase === 'downloading' && total > 0) {
+      const now = Date.now()
+      const elapsed = (now - lastAt) / 1000
+      const speed = elapsed >= 0.75 ? (received - lastBytes) / elapsed : null
+      if (speed !== null && speed > 0) {
+        lastBytes = received
+        lastAt = now
+      }
+      message = `Downloading ${title}`
+      const parts = [`${formatSize(received)} of ${formatSize(total)}`, `${Math.min(100, Math.floor((received / total) * 100))}%`]
+      if (speed !== null && speed > 0) {
+        parts.push(`${formatSize(speed)}/s`, `${formatEta((total - received) / speed)} left`)
+      }
+      if (ev.destPath) parts.push(ev.destPath)
+      detail = parts.join(' · ')
+    } else if (ev.phase === 'installing') {
+      message = `Installing ${title}…`
+      detail = 'Windows asks for administrator rights; the installer runs silently.'
+    } else if (ev.message) {
+      detail = ev.destPath ? `${ev.message} → ${ev.destPath}` : ev.message
+    }
+    emitSetup({ phase, message, detail, progress: total > 0 ? Math.min(1, received / total) : null, vmId: null })
   }
   downloads!.on('event', onEvent)
   try {
@@ -140,7 +172,13 @@ async function runAutomaticSetup(): Promise<StartResult> {
   setupRunning = true
   try {
     let cfg = store.loadConfig()
-    emitSetup({ phase: 'checking', message: 'Checking QEMU, the Windows 11 image and the VM library…', progress: null, vmId: null })
+    emitSetup({
+      phase: 'checking',
+      message: 'Checking QEMU, the Windows 11 image and the VM library…',
+      detail: 'Anything already downloaded or created is reused, so this step is quick on a second run.',
+      progress: null,
+      vmId: null
+    })
 
     let det = await detectQemu(cfg.qemuPath)
     if (!det.qemuPath) {
@@ -165,6 +203,13 @@ async function runAutomaticSetup(): Promise<StartResult> {
       iso = await currentIsoPath(cfg)
       if (!iso) return setupFailed('The ISO download finished, but no bootable Windows 11 ARM64 image was found. Download it again from the Downloads screen.')
     }
+    emitSetup({
+      phase: 'iso',
+      message: 'Found the Windows 11 ARM64 image',
+      detail: `${basename(iso)} · ${formatSize(statSync(iso).size)} · ${iso}`,
+      progress: null,
+      vmId: null
+    })
     const arch = await inspectBootArch(iso)
     if (arch === 'x64') {
       return setupFailed(`The image at ${iso} is the x64 build. An ARM64 Windows 11 image is required.`)
@@ -175,7 +220,9 @@ async function runAutomaticSetup(): Promise<StartResult> {
 
     emitSetup({ phase: 'vm', message: 'Preparing the virtual machine…', progress: null, vmId: null })
     let vm = store.listVms().find((v) => v.os === 'windows11-arm64' && v.diskCreated && existsSync(v.diskPath)) ?? null
+    let createdVm = false
     if (!vm) {
+      createdVm = true
       const fresh = ensureCredentials(defaultVm(cfg, 'Windows 11 ARM64', 'windows11-arm64'))
       vm = { ...fresh, isoPath: iso, display: 'vnc' }
       const disk = await createDisk(det.qemuImgPath, vm.diskPath, vm.diskSizeGb)
@@ -190,7 +237,20 @@ async function runAutomaticSetup(): Promise<StartResult> {
       vm = patched
     }
 
-    emitSetup({ phase: 'starting', message: 'Starting Windows Setup…', progress: null, vmId: vm.id })
+    emitSetup({
+      phase: 'vm',
+      message: createdVm ? 'Created the virtual machine and its disk' : 'Reusing the existing Windows 11 ARM64 VM',
+      detail: `${vm.name} · ${vm.diskSizeGb} GB disk · ${vm.diskPath}`,
+      progress: null,
+      vmId: vm.id
+    })
+    emitSetup({
+      phase: 'starting',
+      message: 'Starting Windows Setup…',
+      detail: `${vm.name} boots the unattended installer; QEMU prints its output on the Console screen.`,
+      progress: null,
+      vmId: vm.id
+    })
     const started = await startVmById(vm.id)
     if (!started.ok) return setupFailed(started.message)
     emitSetup({ phase: 'done', message: 'Windows Setup is running. It installs itself - watch it in the VM Viewer.', progress: null, vmId: vm.id })

@@ -24,6 +24,8 @@ interface AppState {
   setCreateVmOpen: (open: boolean) => void
   /** Progress of the one-click Windows setup flow. */
   setup: SetupEvent
+  /** Timestamped lines of the running setup flow, newest last. */
+  setupLog: string[]
   setupBusy: boolean
   runSetup: () => Promise<void>
   toast: (message: string, kind?: Toast['kind']) => void
@@ -40,6 +42,7 @@ export function AppProvider({ children }: { children: ReactNode }): ReactElement
   const [running, setRunning] = useState<RunningVm[]>([])
   const [createVmOpen, setCreateVmOpen] = useState(false)
   const [setup, setSetup] = useState<SetupEvent>({ phase: 'idle', message: '', progress: null, vmId: null })
+  const [setupLog, setSetupLog] = useState<string[]>([])
   const [toasts, setToasts] = useState<Toast[]>([])
   const toastId = useRef(0)
 
@@ -82,6 +85,18 @@ export function AppProvider({ children }: { children: ReactNode }): ReactElement
     })
     const offSetup = window.api.onSetupEvent((ev) => {
       setSetup(ev)
+      // Text log of the flow: a new line per step, the running download line is
+      // rewritten in place so byte/speed updates do not flood the list.
+      if (ev.message) {
+        const clock = new Date().toLocaleTimeString([], { hour12: false })
+        const line = `${clock}  ${ev.message}${ev.detail ? ` — ${ev.detail}` : ''}`
+        setSetupLog((log) => {
+          const previous = log[log.length - 1] ?? ''
+          if (ev.phase === 'checking') return [line]
+          if (previous.includes(ev.message)) return [...log.slice(0, -1), line]
+          return [...log.slice(-200), line]
+        })
+      }
       if (ev.phase === 'done') {
         void refreshVms()
         void refreshRunning()
@@ -113,12 +128,13 @@ export function AppProvider({ children }: { children: ReactNode }): ReactElement
       createVmOpen,
       setCreateVmOpen,
       setup,
+      setupLog,
       setupBusy: setup.phase === 'checking' || setup.phase === 'qemu' || setup.phase === 'iso' || setup.phase === 'vm' || setup.phase === 'starting',
       runSetup,
       toast,
       toasts
     }),
-    [screen, config, host, vms, running, refresh, refreshHost, refreshVms, refreshRunning, createVmOpen, setup, runSetup, toast, toasts]
+    [screen, config, host, vms, running, refresh, refreshHost, refreshVms, refreshRunning, createVmOpen, setup, setupLog, runSetup, toast, toasts]
   )
 
   return <AppContext.Provider value={value}>{children}</AppContext.Provider>

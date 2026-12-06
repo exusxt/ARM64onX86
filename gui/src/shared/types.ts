@@ -180,6 +180,8 @@ export type SetupPhase = 'idle' | 'checking' | 'qemu' | 'iso' | 'vm' | 'starting
 export interface SetupEvent {
   phase: SetupPhase
   message: string
+  /** Optional second line with the numbers behind the step, e.g. byte counts, speed and time left. */
+  detail?: string
   /** 0..1 while a download is running, otherwise null. */
   progress: number | null
   /** Set once the VM has been created/started. */

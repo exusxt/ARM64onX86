@@ -1,11 +1,33 @@
-import type { ReactElement } from 'react'
-import { Cpu, Download, HardDrive, Loader2, MemoryStick, MonitorCog, Plus, ShieldCheck, Sparkles } from 'lucide-react'
+import { useEffect, useRef, type ReactElement } from 'react'
+import { Check, Circle, Cpu, Download, HardDrive, Loader2, MemoryStick, MonitorCog, Plus, ShieldCheck, Sparkles } from 'lucide-react'
+import type { SetupPhase } from '../../../shared/types'
 import { useApp } from '../state'
 import { Card, Pill, Stat } from '../components/Ui'
 import { StartVmButton } from '../components/StartVmButton'
 
+/** The steps of the one-click flow, in the order the main process runs them. */
+const SETUP_STEPS: Array<{ phase: SetupPhase; label: string }> = [
+  { phase: 'checking', label: 'Check QEMU, the Windows image and the VM library' },
+  { phase: 'qemu', label: 'Install QEMU for Windows' },
+  { phase: 'iso', label: 'Get the Windows 11 ARM64 ISO' },
+  { phase: 'vm', label: 'Create the virtual machine and its disk' },
+  { phase: 'starting', label: 'Boot the unattended Windows Setup' }
+]
+
 export default function Dashboard(): ReactElement {
-  const { host, vms, running, config, setup, setupBusy, runSetup, refreshHost, setScreen, setCreateVmOpen } = useApp()
+  const { host, vms, running, config, setup, setupLog, setupBusy, runSetup, refreshHost, setScreen, setCreateVmOpen } = useApp()
+  const logRef = useRef<HTMLDivElement | null>(null)
+  const stepIndex = SETUP_STEPS.findIndex((s) => s.phase === setup.phase)
+  // The bar tracks downloads; once they are done the later steps show as full.
+  const percent =
+    setup.phase === 'vm' || setup.phase === 'starting' || setup.phase === 'done'
+      ? 100
+      : Math.round((setup.progress ?? 0) * 100)
+
+  // Keep the newest log line in view while the flow runs.
+  useEffect(() => {
+    if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight
+  }, [setupLog])
 
   const readyVms = vms.filter((v) => v.diskCreated)
   const hasWindowsVm = vms.some((v) => v.os === 'windows11-arm64' && v.diskCreated)
@@ -46,23 +68,68 @@ export default function Dashboard(): ReactElement {
             ARM64 image, creates a VM with a virtual disk, and boots the unattended install. No commands, no typing,
             no answer files to fill in.
           </p>
-          {setupBusy && (
-            <div className="mt-4 space-y-2">
-              <div className="h-2 w-full overflow-hidden rounded-full" style={{ background: 'var(--a64-panel2)' }}>
-                <div
-                  className="h-full rounded-full transition-all"
-                  style={{ width: `${Math.round((setup.progress ?? 0) * 100)}%`, background: 'var(--a64-accent)' }}
-                />
+          {(setupBusy || setup.phase === 'error') && (
+            <div className="mt-4 space-y-3">
+              <div className="flex items-center gap-3">
+                <div className="h-2 flex-1 overflow-hidden rounded-full" style={{ background: 'var(--a64-panel2)' }}>
+                  <div
+                    className="h-full rounded-full transition-all"
+                    style={{
+                      width: `${percent}%`,
+                      background: setup.phase === 'error' ? 'var(--a64-bad)' : 'var(--a64-accent)'
+                    }}
+                  />
+                </div>
+                <span className="w-10 text-right text-xs tabular-nums" style={{ color: 'var(--a64-muted)' }}>
+                  {percent}%
+                </span>
               </div>
-              <p className="text-xs" style={{ color: 'var(--a64-muted)' }}>
-                {setup.message}
-              </p>
+
+              <div>
+                <p className="text-sm font-medium" style={{ color: setup.phase === 'error' ? 'var(--a64-bad)' : undefined }}>
+                  {setup.message}
+                </p>
+                {setup.detail && (
+                  <p className="mt-1 break-all text-xs" style={{ color: 'var(--a64-muted)' }}>
+                    {setup.detail}
+                  </p>
+                )}
+              </div>
+
+              <ol className="space-y-1">
+                {SETUP_STEPS.map((step, index) => {
+                  const done = stepIndex > index || setup.phase === 'done'
+                  const active = stepIndex === index && setup.phase !== 'done'
+                  const color = done ? 'var(--a64-good)' : active ? 'var(--a64-accent)' : 'var(--a64-muted)'
+                  return (
+                    <li key={step.phase} className="flex items-center gap-2 text-xs" style={{ color }}>
+                      {done ? (
+                        <Check size={13} />
+                      ) : active ? (
+                        <Loader2 size={13} className="animate-spin" />
+                      ) : (
+                        <Circle size={13} />
+                      )}
+                      <span>{step.label}</span>
+                    </li>
+                  )
+                })}
+              </ol>
+
+              {setupLog.length > 0 && (
+                <div
+                  ref={logRef}
+                  className="max-h-36 space-y-0.5 overflow-auto rounded-lg border px-2 py-1.5 text-[11px] leading-5"
+                  style={{ borderColor: 'var(--a64-border)', background: 'var(--a64-panel2)', color: 'var(--a64-muted)' }}
+                >
+                  {setupLog.map((line, index) => (
+                    <div key={index} className="whitespace-pre-wrap break-all font-mono">
+                      {line}
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
-          )}
-          {setup.phase === 'error' && !setupBusy && (
-            <p className="mt-3 text-xs" style={{ color: 'var(--a64-bad)' }}>
-              {setup.message}
-            </p>
           )}
           {!setupBusy && !needsSetup && (
             <p className="mt-3 text-xs" style={{ color: 'var(--a64-good)' }}>
