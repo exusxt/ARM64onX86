@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>ARM64onX86 - Guest Panel</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #161b22;
+    --line: #30363d;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #4493f8;
+    --ok: #3fb950;
+    --warn: #d29922;
+    --err: #f85149;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: "Segoe UI", system-ui, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    padding: 24px;
+    max-width: 640px;
+  }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  .sub { color: var(--muted); font-size: 12px; margin-bottom: 20px; }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 16px;
+    margin-bottom: 14px;
+  }
+  .card h2 { font-size: 13px; margin: 0 0 10px; text-transform: uppercase; letter-spacing: .5px; color: var(--muted); }
+  .row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--line); }
+  .row:last-child { border-bottom: none; }
+  .row .label { color: var(--muted); font-size: 13px; }
+  .row .val { font-family: Consolas, monospace; font-size: 13px; }
+  code { background: #0d1117; border: 1px solid var(--line); border-radius: 4px; padding: 2px 6px; font-family: Consolas, monospace; font-size: 12px; user-select: all; }
+  .btn {
+    background: var(--accent); color: #fff; border: none; border-radius: 6px;
+    padding: 8px 14px; font-size: 13px; cursor: pointer;
+  }
+  .btn:hover { filter: brightness(1.1); }
+  .hint { font-size: 12px; color: var(--muted); margin-top: 8px; line-height: 1.5; }
+  .status { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
+  .status.ok { background: var(--ok); }
+  .status.err { background: var(--err); }
+</style>
+</head>
+<body>
+  <h1>ARM64onX86 - Guest Panel</h1>
+  <div class="sub">Runs inside your Windows 11 ARM64 virtual machine.</div>
+
+  <div class="card">
+    <h2>Network</h2>
+    <div class="row">
+      <span class="label">Host gateway (SMB / shares)</span>
+      <span class="val" id="host">10.0.2.2</span>
+    </div>
+    <div class="row">
+      <span class="label">This machine</span>
+      <span class="val" id="local">-</span>
+    </div>
+    <div class="row">
+      <span class="label">Host connectivity</span>
+      <span class="val"><span id="statusDot" class="status"></span><span id="statusText">checking...</span></span>
+    </div>
+    <div class="hint">
+      Share a folder on the host, then open <code>\\10.0.2.2\share</code> in File Explorer
+      (start: <code>\\10.0.2.2\</code> and browse). To move whole VHDX data disks, use the
+      mount script below instead - it is much faster than SMB.
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Data VHDX</h2>
+    <div class="hint">
+      ARM64onX86 can attach a VHDX as a second disk. On first boot it is offline and unallocated.
+      Open an <strong>Administrator</strong> PowerShell and run:
+      <p style="margin-top:8px"><code>powershell -ExecutionPolicy Bypass -File C:\Users\Public\mount-disk.ps1</code></p>
+      It initializes the disk, formats it as NTFS and assigns a drive letter. From the host side you
+      can double-click the same VHDX file to read and write files while the VM is stopped.
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Actions</h2>
+    <button class="btn" onclick="probe()">Re-test host network</button>
+    <button class="btn" style="background:#30363d; color:var(--text); margin-left:8px" onclick="copyHost()">Copy host address</button>
+    <div class="hint" id="copyMsg"></div>
+  </div>
+
+<script>
+  const host = document.getElementById('host').textContent
+  const statusDot = document.getElementById('statusDot')
+  const statusText = document.getElementById('statusText')
+  const localEl = document.getElementById('local')
+
+  function probe() {
+    statusDot.className = 'status'
+    statusText.textContent = 'checking...'
+    fetch('http://' + host + '/', { mode: 'no-cors', cache: 'no-store' })
+      .then(function () { statusDot.className = 'status ok'; statusText.textContent = 'reachable' })
+      .catch(function () {
+        // no-cors keeps us from reading status; a rejection means unreachable.
+        statusDot.className = 'status err'
+        statusText.textContent = 'unreachable (no HTTP server on host - expected)'
+      })
+  }
+
+  function copyHost() {
+    var msg = document.getElementById('copyMsg')
+    var done = function () { msg.textContent = 'Copied to clipboard.' }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText('\\\\' + host + '\\').then(done).catch(done)
+    } else {
+      done()
+    }
+  }
+
+  localEl.textContent = location.hostname || 'this-guest'
+  probe()
+</script>
+</body>
+</html>

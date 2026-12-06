@@ -1,0 +1,243 @@
+/**
+ * Shared type definitions for ARM64onX86. These describe the contract between
+ * the React renderer, the Electron main process and the QEMU command builder,
+ * so every IPC payload stays in sync across the process boundary.
+ */
+
+/** OS presets that change the default QEMU wiring for a new VM. */
+export type OsPreset = 'windows11-arm64' | 'linux-arm64' | 'other-arm64'
+
+export const OS_PRESET_LABELS: Record<OsPreset, string> = {
+  'windows11-arm64': 'Windows 11 ARM64',
+  'linux-arm64': 'Linux ARM64',
+  'other-arm64': 'Other / Custom ARM64'
+}
+
+/** Window/display backend QEMU is launched with. 'vnc' runs QEMU headless with
+ * a VNC server on 127.0.0.1 that the app's built-in VM Viewer renders. */
+export type DisplayMode = 'gtk' | 'sdl' | 'none' | 'vnc'
+
+export const DISPLAY_LABELS: Record<DisplayMode, string> = {
+  gtk: 'GTK (recommended)',
+  sdl: 'SDL',
+  none: 'Headless (no window)',
+  vnc: 'Embedded (VM Viewer)'
+}
+
+/** Networking backend for the guest. */
+export type NetMode = 'user' | 'none'
+
+export const NET_LABELS: Record<NetMode, string> = {
+  user: 'User-mode (NAT)',
+  none: 'Disabled'
+}
+
+/** Which accelerator QEMU should try. ARM64 guests on x86 hosts usually need
+ * TCG (pure emulation); WHPX is kept as an option for experimentation. */
+export type AccelMode = 'auto' | 'tcg' | 'whpx'
+
+export const ACCEL_LABELS: Record<AccelMode, string> = {
+  auto: 'Auto (TCG, multi-threaded)',
+  tcg: 'TCG (single thread)',
+  whpx: 'WHPX (may not work for ARM64)'
+}
+
+/** How the virtual disk is attached to the guest. virtio is fast but needs
+ * virtio-win ARM64 drivers installed inside Windows; usb works with the inbox
+ * USB stack but is much slower. */
+export type DiskInterface = 'virtio' | 'usb'
+
+export const DISK_INTERFACE_LABELS: Record<DiskInterface, string> = {
+  virtio: 'virtio-blk-pci (fast, needs drivers)',
+  usb: 'USB storage (slow, no drivers needed)'
+}
+
+/** A stored virtual machine definition. */
+export interface VmConfig {
+  id: string
+  name: string
+  os: OsPreset
+  ramMb: number
+  cpus: number
+  diskPath: string
+  diskSizeGb: number
+  diskCreated: boolean
+  isoPath: string | null
+  /** Optional second, data-exchange disk in VHDX format. */
+  vhdxPath: string | null
+  vhdxInterface: DiskInterface
+  firmwarePath: string | null
+  display: DisplayMode
+  network: NetMode
+  accel: AccelMode
+  diskInterface: DiskInterface
+  extraArgs: string
+  /** Fully-automatic Windows install (answer file + guest tools at first boot). */
+  unattended: boolean
+  /** Local account the answer file creates; shown to the user at boot. */
+  unattendUser: string
+  unattendPassword: string
+  /**
+   * True once Windows Setup has rebooted at least once (or the user marked the
+   * VM manually): from then on QEMU boots from the virtual disk instead of the
+   * install ISO, which is what turns "install" into a normal boot.
+   */
+  installed?: boolean
+  createdAt: string
+}
+
+/** Everything the app knows about the host's QEMU installation. */
+export interface HostInfo {
+  qemuInstalled: boolean
+  qemuPath: string | null
+  qemuVersion: string | null
+  firmwarePath: string | null
+  whpxAvailable: boolean
+  cpuName: string | null
+  cpuCount: number
+  totalRamMb: number
+}
+
+/** A VM that is currently running under QEMU. */
+export interface RunningVm {
+  id: string
+  name: string
+  pid: number
+  startedAt: string
+  /** VNC port for embedded viewing, when the VM's display mode is 'vnc'. */
+  vncPort: number | null
+}
+
+/** A dirty-rectangle framebuffer update pushed from main to the renderer so the
+ * VM Viewer can paint it onto a canvas. `rects` are pixel data in BGRA order
+ * (PixelFormat 32bpp), one Uint8Array per rectangle, scanned left-to-right,
+ * top-to-bottom, `w * h * 4` bytes each. */
+export interface VncFrame {
+  vmId: string
+  width: number
+  height: number
+  /** Full-width scanline stride in pixels (QEMU may pad). Data rows after the
+   *  first are offset by `stridePixels * 4` bytes. */
+  stride: number
+  rects: Array<{ x: number; y: number; w: number; h: number; data: Uint8Array }>
+}
+
+/** Status of one VM's embedded VNC session. */
+export interface VncStatus {
+  vmId: string
+  connected: boolean
+  width: number
+  height: number
+  message?: string
+}
+
+/** An input event forwarded from the renderer to the running VM's VNC session. */
+export interface VncInput {
+  vmId: string
+  type: 'pointer' | 'key'
+  /** Pointer: normalized x/y (0..1) and pressed buttons. */
+  x?: number
+  y?: number
+  buttons?: number
+  /** Key: X11 keysym + pressed flag. */
+  keysym?: number
+  down?: boolean
+}
+
+/** Result of starting a VM. */
+export interface StartResult {
+  ok: boolean
+  message: string
+  pid?: number
+}
+
+/** Result of a generic operation (create disk, save config, …). */
+export interface OpResult {
+  ok: boolean
+  message: string
+}
+
+/** One line of the rolling QEMU log. */
+export interface LogEntry {
+  time: string | null
+  level: 'info' | 'warn' | 'error'
+  message: string
+}
+
+/** Streamed QEMU runtime events, pushed from main to the renderer. */
+export interface VmRuntimeEvent {
+  type: 'log' | 'started' | 'stopped' | 'error' | 'installed'
+  vmId: string
+  level?: 'info' | 'warn' | 'error'
+  message?: string
+  timestamp?: string
+}
+
+/** Steps of the one-click "set everything up and install Windows" flow. */
+export type SetupPhase = 'idle' | 'checking' | 'qemu' | 'iso' | 'vm' | 'starting' | 'done' | 'error'
+
+/** Progress of the automatic setup flow, pushed main -> renderer. */
+export interface SetupEvent {
+  phase: SetupPhase
+  message: string
+  /** 0..1 while a download is running, otherwise null. */
+  progress: number | null
+  /** Set once the VM has been created/started. */
+  vmId?: string | null
+  error?: boolean
+}
+
+/** Persistent app-level settings (kept in userData/app.json). */
+export interface AppConfig {
+  /** Custom QEMU binary path override; null = auto-detect. */
+  qemuPath: string | null
+  /** Folder new virtual disks are created in. */
+  defaultVmDir: string
+  /** Whether auto-detection found a usable QEMU install. */
+  qemuAutoDetected: boolean
+  /** Path of the Windows 11 ARM64 ISO downloaded by the app, if any. */
+  win11IsoPath: string | null
+  /** Last resolved destination paths per download job (detected on startup). */
+  downloadPaths: Partial<Record<DownloadJobId, string>>
+}
+
+/** A downloadable resource shown on the Downloads screen. */
+export interface DownloadCard {
+  id: string
+  title: string
+  description: string
+  url: string
+  tag: string
+}
+
+/** Identifiers for the built-in download jobs. */
+export type DownloadJobId = 'qemu' | 'win11' | 'virtio' | 'guest-tools'
+
+/** Phase a download job is in. */
+export type DownloadPhase = 'idle' | 'resolving' | 'downloading' | 'installing' | 'done' | 'error'
+
+/** A resolved download: a concrete URL plus where the file will be written. */
+export interface DownloadInfo {
+  id: DownloadJobId
+  title: string
+  fileName: string
+  url: string
+  sizeBytes: number | null
+  destPath: string
+}
+
+/** Current state of a download job, pushed main -> renderer. */
+export interface DownloadEvent {
+  id: DownloadJobId
+  phase: DownloadPhase
+  message?: string
+  receivedBytes?: number
+  totalBytes?: number
+  destPath?: string
+}
+
+export const QEMU_BINARY = 'qemu-system-aarch64.exe'
+export const QEMU_IMG = 'qemu-img.exe'
+
+/** Firmware file QEMU for Windows ships under its share/ directory. */
+export const EDK2_FIRMWARE = 'edk2-aarch64-code.fd'

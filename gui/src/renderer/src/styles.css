@@ -1,0 +1,126 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --a64-bg: #0b1020;
+  --a64-panel: #141a2e;
+  --a64-panel2: #1b2340;
+  --a64-deep: #080c18;
+  --a64-border: rgba(255, 255, 255, 0.08);
+  --a64-borderlight: rgba(255, 255, 255, 0.16);
+  --a64-accent: #22d3ee;
+  --a64-accent2: #a78bfa;
+  --a64-good: #34d399;
+  --a64-warn: #fbbf24;
+  --a64-bad: #f87171;
+  --a64-muted: #8b93a7;
+  --a64-text: #e6e9f2;
+  --a64-glow: 0 0 24px rgba(34, 211, 238, 0.25);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  overflow: hidden;
+}
+
+body {
+  margin: 0;
+  background: var(--a64-bg);
+  color: var(--a64-text);
+  font-family:
+    'Segoe UI',
+    system-ui,
+    -apple-system,
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+*::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.18);
+  border-radius: 4px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+select,
+option {
+  color: var(--a64-text);
+  background-color: var(--a64-panel2);
+}
+
+input[type='range'] {
+  accent-color: var(--a64-accent);
+}
+
+@layer components {
+  .panel {
+    @apply rounded-xl border bg-a64-panel;
+    border-color: var(--a64-border);
+  }
+  .panel-deep {
+    @apply rounded-xl border;
+    background-color: var(--a64-deep);
+    border-color: var(--a64-border);
+  }
+  .btn {
+    @apply inline-flex select-none items-center justify-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40;
+  }
+  .btn-primary {
+    @apply btn text-slate-950;
+    background: linear-gradient(135deg, var(--a64-accent), var(--a64-accent2));
+  }
+  .btn-secondary {
+    @apply btn text-a64-text;
+    background: var(--a64-panel2);
+    border: 1px solid var(--a64-borderlight);
+  }
+  .btn-secondary:hover:not(:disabled) {
+    border-color: var(--a64-accent);
+  }
+  .btn-ghost {
+    @apply btn text-a64-muted;
+  }
+  .btn-ghost:hover:not(:disabled) {
+    color: var(--a64-text);
+    background: var(--a64-panel2);
+  }
+  .btn-danger {
+    @apply btn;
+    background: rgba(248, 113, 113, 0.12);
+    border: 1px solid rgba(248, 113, 113, 0.35);
+    color: var(--a64-bad);
+  }
+  .btn-danger:hover:not(:disabled) {
+    background: rgba(248, 113, 113, 0.22);
+  }
+  .field-label {
+    @apply mb-1.5 block text-xs font-medium uppercase tracking-wider;
+    color: var(--a64-muted);
+  }
+  .field-input {
+    @apply w-full rounded-lg px-3 py-2 text-sm outline-none;
+    background: var(--a64-panel2);
+    border: 1px solid var(--a64-border);
+    color: var(--a64-text);
+  }
+  .field-input:focus {
+    border-color: var(--a64-accent);
+  }
+  .chip {
+    @apply inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium;
+  }
+}

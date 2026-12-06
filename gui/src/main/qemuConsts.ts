@@ -1,0 +1,21 @@
+/** Internal constants shared across the main process. */
+
+export const ACCEL_TCG = 'tcg,thread=multi'
+
+/** Name of the QEMU system emulator the app drives. */
+export const QEMU_BINARY = 'qemu-system-aarch64.exe'
+
+/** Disk image tool shipped with every QEMU install. */
+export const QEMU_IMG = 'qemu-img.exe'
+
+/** Firmware file QEMU for Windows ships under its share/ directory. */
+export const EDK2_FIRMWARE = 'edk2-aarch64-code.fd'
+
+/** Persistent app settings file name inside userData. */
+export const APP_SETTINGS_FILE = 'app.json'
+
+/** Persistent VM library file name inside userData. */
+export const VM_LIBRARY_FILE = 'vms.json'
+
+/** Sub-folder of userData where per-VM UEFI var stores live. */
+export const VARS_DIR = 'vars'

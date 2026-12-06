@@ -1,0 +1,786 @@
+/**
+ * Download engine: resolves and streams the three things the app needs from
+ * the network — the QEMU for Windows installer, Microsoft's official
+ * Windows 11 ARM64 ISO, and (optionally) the virtio-win drivers ISO.
+ *
+ * The Windows 11 ARM64 link is resolved through Microsoft's public
+ * software-download connector — the same flow the official web page uses —
+ * so the app always points at a current, signed download URL instead of a
+ * stale hardcoded link.
+ */
+import { EventEmitter } from 'node:events'
+import { createWriteStream, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { spawn } from 'node:child_process'
+import http from 'node:http'
+import https from 'node:https'
+import { basename, join } from 'node:path'
+import type { DownloadEvent, DownloadInfo, DownloadJobId, DownloadPhase, OpResult } from '../shared/types'
+import { getAnubisCookie, headUrl } from './anubis'
+import { inspectBootArch } from './qemu'
+
+const QEMU_LISTING = 'https://qemu.weilnetz.de/w64/'
+const QEMU_SETUP_RE = /href="(qemu-w64-setup-(\d{8})\.exe)"/g
+const VIRTIO_WIN_ISO = 'https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso'
+/** Local file name of the QEMU guest tools installer. */
+export const GUEST_TOOLS_EXE = 'virtio-win-guest-tools.exe'
+const GUEST_TOOLS = 'https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win-guest-tools.exe'
+
+// Microsoft software-download connector credentials (public constants).
+const MSFT_ORG_ID = 'y6jn8c31'
+const MSFT_PROFILE = '606624d44113'
+const MSFT_INSTANCE = '560dc9f3-1aa5-4a2f-b63c-9e18f8d0e175'
+const MSFT_REFERER = 'https://www.microsoft.com/software-download/windows11'
+// Windows 11 25H2 Home/Pro/Edu: the second id of each pair is the ARM64 build.
+const WINDOWS_11_EDITION_IDS = [3321, 3324]
+
+const UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
+
+async function fetchText(url: string, headers: Record<string, string> = {}): Promise<string> {
+  const res = await fetch(url, { headers: { 'User-Agent': UA, ...headers } })
+  if (!res.ok) throw new Error(`Request to ${url} failed (HTTP ${res.status}).`)
+  return await res.text()
+}
+
+async function fetchJson(url: string, headers: Record<string, string> = {}): Promise<Record<string, unknown>> {
+  const res = await fetch(url, { headers: { 'User-Agent': UA, ...headers } })
+  if (!res.ok) throw new Error(`Request to ${url} failed (HTTP ${res.status}).`)
+  return (await res.json()) as Record<string, unknown>
+}
+
+/** Best-effort Content-Length for a URL; null when the server hides it. */
+async function headContentLength(url: string): Promise<number | null> {
+  try {
+    const res = await fetch(url, { method: 'HEAD', headers: { 'User-Agent': UA } })
+    const len = Number(res.headers.get('content-length'))
+    return Number.isFinite(len) && len > 0 ? len : null
+  } catch {
+    return null
+  }
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+
+/**
+ * Microsoft whitelists a browser session before its connector APIs answer.
+ * This mirrors what the official download page does in the background.
+ * Small pauses between the steps keep Microsoft's bot protection happy.
+ */
+async function initMicrosoftSession(sessionId: string): Promise<void> {
+  await fetchText(`https://vlscppe.microsoft.com/tags?org_id=${MSFT_ORG_ID}&session_id=${sessionId}`)
+  await sleep(700)
+  const mdt = await fetchText(
+    `https://ov-df.microsoft.com/mdt.js?instanceId=${MSFT_INSTANCE}&PageId=si&session_id=${sessionId}`
+  )
+  const w = mdt.match(/[?&]w=([A-Fa-f0-9]+)/)?.[1]
+  const rticks = mdt.match(/rticks="\+?(\d+)/)?.[1]
+  if (!w || !rticks) throw new Error('Could not initialize a download session with Microsoft.')
+  await sleep(700)
+  await fetchText(
+    `https://ov-df.microsoft.com/?session_id=${sessionId}&CustomerId=${MSFT_INSTANCE}&PageId=si&w=${w}&mdt=${Date.now()}&rticks=${rticks}`
+  )
+}
+
+interface MsftSku {
+  Id: string
+  Language: string
+  LocalizedLanguage: string
+  /** Which WINDOWS_11_EDITION_IDS entry this SKU belongs to. */
+  edition: number
+}
+
+interface MsftLink {
+  DownloadType: number
+  Uri: string
+}
+
+/** Language display names Microsoft uses for the most common locales. */
+const LANG_DISPLAY: Record<string, string> = {
+  en: 'English',
+  'en-gb': 'English International',
+  ar: 'Arabic',
+  'pt-br': 'Brazilian Portuguese',
+  bg: 'Bulgarian',
+  'zh-cn': 'Chinese (Simplified)',
+  'zh-tw': 'Chinese (Traditional)',
+  hr: 'Croatian',
+  cs: 'Czech',
+  da: 'Danish',
+  nl: 'Dutch',
+  et: 'Estonian',
+  fi: 'Finnish',
+  fr: 'French',
+  de: 'German',
+  el: 'Greek',
+  he: 'Hebrew',
+  hu: 'Hungarian',
+  id: 'Indonesian',
+  it: 'Italian',
+  ja: 'Japanese',
+  kk: 'Kazakh',
+  ko: 'Korean',
+  lv: 'Latvian',
+  lt: 'Lithuanian',
+  ms: 'Malay',
+  nb: 'Norwegian',
+  pl: 'Polish',
+  pt: 'Portuguese',
+  ro: 'Romanian',
+  ru: 'Russian',
+  sr: 'Serbian Latin',
+  sk: 'Slovak',
+  sl: 'Slovenian',
+  es: 'Spanish',
+  sv: 'Swedish',
+  th: 'Thai',
+  tr: 'Turkish',
+  uk: 'Ukrainian',
+  vi: 'Vietnamese'
+}
+
+/** True when a SKU matches a locale like "en-us" or "de-de". */
+function skuMatchesLocale(sku: MsftSku, locale: string): boolean {
+  const lang = locale.split('-')[0].toLowerCase()
+  const want = LANG_DISPLAY[lang] ?? LANG_DISPLAY[locale.toLowerCase()] ?? ''
+  if (!want) return false
+  if (locale.toLowerCase() === 'en-us' && sku.Language === 'English') return true
+  if (sku.Language === want) return true
+  if (sku.LocalizedLanguage === want) return true
+  return sku.LocalizedLanguage.toLowerCase().includes(want.toLowerCase())
+}
+
+async function getSkus(sessionId: string, editionId: number, locale: string): Promise<MsftSku[]> {
+  const url =
+    `https://www.microsoft.com/software-download-connector/api/getskuinformationbyproductedition` +
+    `?profile=${MSFT_PROFILE}&productEditionId=${editionId}&SKU=undefined&friendlyFileName=undefined&Locale=${locale}&sessionID=${sessionId}`
+  const data = await fetchJson(url, { Referer: MSFT_REFERER, Accept: 'application/json, text/plain, */*' })
+  const errors = data.Errors as Array<{ Value: string }> | undefined
+  if (errors?.length) throw new Error(errors[0].Value)
+  const skus = (data.Skus as MsftSku[]) ?? []
+  if (skus.length === 0) {
+    throw new Error(`Microsoft returned no SKUs for edition ${editionId} (response keys: ${Object.keys(data).join(', ') || 'none'}).`)
+  }
+  return skus.map((s) => ({ ...s, edition: editionId }))
+}
+
+async function getDownloadLinks(sessionId: string, skuId: string, locale: string): Promise<MsftLink[]> {
+  const url =
+    `https://www.microsoft.com/software-download-connector/api/GetProductDownloadLinksBySku` +
+    `?profile=${MSFT_PROFILE}&productEditionId=undefined&SKU=${skuId}&friendlyFileName=undefined&Locale=${locale}&sessionID=${sessionId}`
+  const data = await fetchJson(url, { Referer: MSFT_REFERER })
+  const errors = data.Errors as Array<{ Value: string }> | undefined
+  if (errors?.length) throw new Error(errors[0].Value)
+  return (data.ProductDownloadOptions as MsftLink[]) ?? []
+}
+
+/** Mirrors how Fido (the reference tool) retries: fresh attempts, 2s apart. */
+const MS_RETRY_DELAY_MS = 2000
+
+/**
+ * Microsoft's bot protection refuses requests from some networks for a while.
+ * Turn its opaque error into something the user can act on.
+ */
+function friendlyMsError(raw: string): string {
+  if (/sentinel/i.test(raw)) {
+    return (
+      "Microsoft's bot protection turned down the request from this network. " +
+      'Wait a few minutes and retry, or grab the ISO manually in your browser from the official page.'
+    )
+  }
+  return raw
+}
+
+/**
+ * Resolves a current, signed download URL for the Windows 11 ARM64 ISO.
+ * Microsoft intermittently returns an empty SKU list or rejects a session, so
+ * the whole flow is retried with a fresh session per attempt — first in the
+ * user's locale, then in en-US (like Fido falls back to).
+ */
+export async function resolveWindows11Iso(locale: string): Promise<{ url: string; fileName: string }> {
+  const locales = [...new Set([locale.toLowerCase(), 'en-us'])]
+  let lastError = ''
+  for (const loc of locales) {
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        return await resolveWindows11IsoOnce(loc)
+      } catch (e) {
+        lastError = e instanceof Error ? e.message : String(e)
+        const isLast = loc === locales[locales.length - 1] && attempt === 2
+        if (!isLast) await sleep(MS_RETRY_DELAY_MS)
+      }
+    }
+  }
+  throw new Error(friendlyMsError(lastError))
+}
+
+/**
+ * Microsoft ties each download session to the SKUs retrieved with it — a fresh
+ * session per edition, exactly like the official page and Fido do.
+ */
+async function resolveWindows11IsoOnce(locale: string): Promise<{ url: string; fileName: string }> {
+  const sessionForEdition = new Map<number, string>()
+  for (const editionId of WINDOWS_11_EDITION_IDS) {
+    const sessionId = randomUUID()
+    await initMicrosoftSession(sessionId)
+    sessionForEdition.set(editionId, sessionId)
+  }
+
+  const skus: MsftSku[] = []
+  for (const editionId of WINDOWS_11_EDITION_IDS) {
+    skus.push(...(await getSkus(sessionForEdition.get(editionId)!, editionId, locale)))
+  }
+  if (skus.length === 0) {
+    throw new Error('Microsoft did not list any Windows 11 ARM64 downloads.')
+  }
+
+  // Prefer a language match on the ARM64 edition, then any language match,
+  // then any SKU at all. The DownloadType field decides what is truly ARM64.
+  const langMatch = (e: MsftSku): boolean => skuMatchesLocale(e, locale)
+  const armEdition = (e: MsftSku): boolean => e.edition === WINDOWS_11_EDITION_IDS[1]
+  const armLang = skus.filter((s) => armEdition(s) && langMatch(s))
+  const anyLang = skus.filter(langMatch)
+  const candidates = [...armLang, ...skus.filter(armEdition), ...anyLang]
+  const seen = new Set<string>()
+  for (const sku of candidates) {
+    if (seen.has(sku.Id)) continue
+    seen.add(sku.Id)
+    const links = await getDownloadLinks(sessionForEdition.get(sku.edition)!, sku.Id, locale)
+    const arm64 = links.find((l) => l.DownloadType === 2)
+    if (arm64) {
+      const fileName = basename(new URL(arm64.Uri).pathname) || 'Windows11_arm64.iso'
+      return { url: arm64.Uri, fileName }
+    }
+  }
+  throw new Error('No ARM64 image was offered for the selected language.')
+}
+
+/** Resolves the newest official QEMU for Windows installer. */
+export async function resolveQemuInstaller(): Promise<{ url: string; fileName: string; sizeBytes: number | null }> {
+  const html = await fetchText(QEMU_LISTING)
+  const files: Array<{ name: string; date: string }> = []
+  for (const match of html.matchAll(QEMU_SETUP_RE)) {
+    files.push({ name: match[1], date: match[2] })
+  }
+  if (files.length === 0) throw new Error('Could not determine the latest QEMU installer version.')
+  files.sort((a, b) => (a.date < b.date ? 1 : -1))
+  const url = `${QEMU_LISTING}${files[0].name}`
+  return { url, fileName: files[0].name, sizeBytes: await headContentLength(url) }
+}
+
+export interface ResolveResult {
+  ok: boolean
+  message: string
+  info?: DownloadInfo
+}
+
+interface JobInfo {
+  id: DownloadJobId
+  title: string
+  info: DownloadInfo | null
+  phase: DownloadPhase
+  received: number
+  total: number
+  cancelled: boolean
+  message?: string
+}
+
+const JOB_TITLES: Record<DownloadJobId, string> = {
+  qemu: 'QEMU for Windows',
+  win11: 'Windows 11 ARM64 ISO',
+  virtio: 'virtio-win drivers ISO',
+  'guest-tools': 'QEMU guest tools'
+}
+
+/**
+ * Resolves download links, streams files to the app's downloads folder with
+ * progress, resumes interrupted downloads when the server supports ranges,
+ * and (for QEMU) runs the silent installer afterwards.
+ */
+export class DownloadManager extends EventEmitter {
+  private readonly dir: string
+  private readonly jobs: Record<DownloadJobId, JobInfo> = {
+    qemu: { id: 'qemu', title: JOB_TITLES.qemu, info: null, phase: 'idle', received: 0, total: 0, cancelled: false },
+    win11: { id: 'win11', title: JOB_TITLES.win11, info: null, phase: 'idle', received: 0, total: 0, cancelled: false },
+    virtio: { id: 'virtio', title: JOB_TITLES.virtio, info: null, phase: 'idle', received: 0, total: 0, cancelled: false },
+    'guest-tools': { id: 'guest-tools', title: JOB_TITLES['guest-tools'], info: null, phase: 'idle', received: 0, total: 0, cancelled: false }
+  }
+  /** Anubis auth cookies earned per job for fedorapeople.org downloads. */
+  private readonly anubis = new Map<DownloadJobId, string>()
+  private activeStreams = new Map<DownloadJobId, string>()
+
+  constructor(userData: string, private readonly isQemuInstalled: () => Promise<boolean>) {
+    super()
+    this.dir = join(userData, 'downloads')
+    mkdirSync(this.dir, { recursive: true })
+  }
+
+  downloadsDir(): string {
+    return this.dir
+  }
+
+  /** Marks jobs as downloaded/installed when their file already exists on
+   *  disk (e.g. after an app restart). QEMU only counts as "done" when the
+   *  binary is actually installed; the Windows ISO only counts as done when it
+   *  really is a bootable ARM64 image (a partial download is not one). */
+  async primeExisting(paths: Partial<Record<DownloadJobId, string>>, qemuInstalled: boolean): Promise<void> {
+    for (const id of Object.keys(this.jobs) as DownloadJobId[]) {
+      const known = paths[id]
+      const p = (known && this.fileUsable(known) ? known : null) ?? this.scanExisting(id)
+      if (!p) continue
+      let size = 0
+      try {
+        size = statSync(p).size
+      } catch {
+        continue
+      }
+      if (size <= 0) continue
+      const job = this.jobs[id]
+      job.info = { id, title: job.title, fileName: basename(p), url: '', sizeBytes: size, destPath: p }
+      job.received = size
+      job.total = size
+      if (id === 'qemu') {
+        if (qemuInstalled) {
+          job.phase = 'done'
+          job.message = 'QEMU is already installed.'
+        } else {
+          job.phase = 'idle'
+          job.message = 'Installer downloaded — click Download to install it.'
+        }
+      } else if (id === 'win11' && (await inspectBootArch(p)) !== 'arm64') {
+        job.phase = 'idle'
+        job.message = 'Existing ISO is not a bootable ARM64 Windows image — download it again.'
+        this.emitJob(job, job.message)
+        continue
+      } else {
+        job.phase = 'done'
+        job.message = 'Downloaded.'
+      }
+    }
+  }
+
+  /** Path of the app-downloaded Windows 11 ARM64 ISO, if a bootable one is on
+   *  disk. A large file that lacks the ARM64 EFI bootloader (partial download,
+   *  wrong image) is deliberately NOT returned so the app never boots it. */
+  async downloadedWin11Iso(): Promise<string | null> {
+    const job = this.jobs.win11
+    const cand =
+      job.info?.destPath && this.fileUsable(job.info.destPath) ? job.info.destPath : this.scanExisting('win11')
+    if (!cand) return null
+    if ((await inspectBootArch(cand)) !== 'arm64') return null
+    return cand
+  }
+
+  /** Path to the virtio-win drivers ISO if it was downloaded, else null. */
+  downloadedVirtioIso(): string | null {
+    return this.scanExisting('virtio')
+  }
+
+  private fileUsable(p: string): boolean {
+    try {
+      return statSync(p).size > 0
+    } catch {
+      return false
+    }
+  }
+
+  /** Finds a job's file by name in the downloads folder when no path was
+   *  recorded (e.g. the first run after an upgrade). */
+  private scanExisting(id: DownloadJobId): string | null {
+    let entries: string[]
+    try {
+      entries = readdirSync(this.dir)
+    } catch {
+      return null
+    }
+    if (id === 'qemu') {
+      const q = entries.filter((n) => /^qemu-w64-setup-.*\.exe$/i.test(n)).sort()
+      return q.length ? join(this.dir, q[q.length - 1]) : null
+    }
+    if (id === 'virtio') {
+      return entries.some((n) => n.toLowerCase() === 'virtio-win.iso') ? join(this.dir, 'virtio-win.iso') : null
+    }
+    if (id === 'guest-tools') {
+      return entries.some((n) => n.toLowerCase() === GUEST_TOOLS_EXE) ? join(this.dir, GUEST_TOOLS_EXE) : null
+    }
+    if (id === 'win11') {
+      let best: string | null = null
+      let bestSize = 512 * 1024 * 1024
+      for (const n of entries) {
+        if (!/\.iso$/i.test(n) || n.toLowerCase() === 'virtio-win.iso') continue
+        try {
+          const s = statSync(join(this.dir, n)).size
+          if (s > bestSize) {
+            bestSize = s
+            best = join(this.dir, n)
+          }
+        } catch {
+          // ignore unreadable entries
+        }
+      }
+      return best
+    }
+    return null
+  }
+
+  status(id: DownloadJobId): DownloadEvent {
+    const job = this.jobs[id]
+    const base: DownloadEvent = { id, phase: job.phase, receivedBytes: job.received, totalBytes: job.total }
+    if (job.message) base.message = job.message
+    return job.info ? { ...base, destPath: job.info.destPath } : base
+  }
+
+  private emitJob(job: JobInfo, message?: string): void {
+    const ev: DownloadEvent = { id: job.id, phase: job.phase, receivedBytes: job.received, totalBytes: job.total }
+    ev.message = message ?? job.message
+    if (job.info) ev.destPath = job.info.destPath
+    this.emit('event', ev)
+  }
+
+  /** Finds the download URL and target file name for a job. */
+  async resolve(id: DownloadJobId, locale: string): Promise<ResolveResult> {
+    const job = this.jobs[id]
+    job.phase = 'resolving'
+    job.received = 0
+    job.total = 0
+    job.cancelled = false
+    this.emitJob(job, 'Looking for the download link…')
+    try {
+      let url = ''
+      let fileName = ''
+      let sizeBytes: number | null = null
+      if (id === 'qemu') {
+        const r = await resolveQemuInstaller()
+        url = r.url
+        fileName = r.fileName
+        sizeBytes = r.sizeBytes
+      } else if (id === 'win11') {
+        const r = await resolveWindows11Iso(locale)
+        url = r.url
+        fileName = r.fileName
+        sizeBytes = await headContentLength(url)
+      } else {
+        // virtio-win lives on fedorapeople.org, which now sits behind an
+        // Anubis proof-of-work gate; earn a session cookie before streaming.
+        url = id === 'guest-tools' ? GUEST_TOOLS : VIRTIO_WIN_ISO
+        fileName = id === 'guest-tools' ? GUEST_TOOLS_EXE : 'virtio-win.iso'
+        this.anubis.delete(id)
+        const cookie = await getAnubisCookie(url)
+        if (cookie) {
+          this.anubis.set(id, cookie)
+          sizeBytes = await headUrl(url, cookie)
+        }
+      }
+      if ((id === 'virtio' || id === 'guest-tools') && !this.anubis.has(id)) {
+        throw new Error(
+          'fedorapeople.org refused automated access (bot protection). Please download this file manually in a browser and point the VM at it.'
+        )
+      }
+      const info: DownloadInfo = { id, title: job.title, fileName, url, sizeBytes, destPath: join(this.dir, fileName) }
+      job.info = info
+      const have = existingSize(info.destPath)
+      if (id === 'win11' && have > 0 && (await inspectBootArch(info.destPath)) !== 'arm64') {
+        // A leftover partial/corrupt download would never boot and resuming it
+        // would corrupt the re-download, so drop it and start fresh.
+        rmSync(info.destPath, { force: true })
+        job.received = 0
+        job.total = 0
+        job.phase = 'idle'
+        this.emitJob(job, 'The old Windows ISO file was incomplete — downloading a fresh copy.')
+        return { ok: true, message: 'Fresh download.', info }
+      }
+      if (have > 0 && (info.sizeBytes == null || have >= info.sizeBytes)) {
+        // The file already exists in full (e.g. downloaded in a previous
+        // session) — surface it as done instead of asking the user to
+        // download again.
+        job.received = have
+        job.total = have
+        if (id === 'qemu' && !(await this.isQemuInstalled())) {
+          job.phase = 'idle'
+          job.message = 'Installer downloaded — click Download to install it.'
+          this.emitJob(job, job.message)
+          return { ok: true, message: 'Installer already downloaded.', info }
+        }
+        job.phase = 'done'
+        job.message = id === 'qemu' ? 'QEMU is already installed.' : 'Downloaded.'
+        this.emitJob(job, job.message)
+        return { ok: true, message: 'Already downloaded.', info }
+      }
+      job.phase = 'idle'
+      this.emitJob(job, `Ready: ${fileName}${sizeBytes ? ` (${formatBytes(sizeBytes)})` : ''}`)
+      return { ok: true, message: 'Resolved.', info }
+    } catch (e) {
+      job.phase = 'error'
+      this.emitJob(job, e instanceof Error ? e.message : String(e))
+      return { ok: false, message: e instanceof Error ? e.message : String(e) }
+    }
+  }
+
+  /** Streams the resolved file and, for QEMU, installs it afterwards. */
+  async start(id: DownloadJobId): Promise<OpResult> {
+    const job = this.jobs[id]
+    if (!job.info) return { ok: false, message: 'Resolve the download link first.' }
+    if (job.phase === 'downloading' || job.phase === 'installing') return { ok: false, message: 'Already running.' }
+    job.cancelled = false
+
+    // QEMU is a two-part job: the installer must actually run. If the file is
+    // already fully on disk (e.g. a previous attempt downloaded it) but QEMU
+    // is not installed yet, install from the existing file instead of
+    // claiming "done".
+    if (id === 'qemu') {
+      const fileFull = job.info.sizeBytes ? existingSize(job.info.destPath) >= job.info.sizeBytes : false
+      if (!fileFull) {
+        const res = await this.stream(job)
+        if (!res.ok) {
+          job.phase = 'error'
+          this.emitJob(job, res.message)
+          return res
+        }
+      } else if (await this.isQemuInstalled()) {
+        job.phase = 'done'
+        job.received = job.total = job.info.sizeBytes ?? 0
+        this.emitJob(job, 'QEMU is already installed.')
+        return { ok: true, message: 'QEMU is already installed.' }
+      }
+
+      job.phase = 'installing'
+      this.emitJob(job, 'Installing QEMU… (confirm the UAC prompt if one appears)')
+      const install = await installQemuSilent(job.info.destPath)
+      if (!install.ok) {
+        job.phase = 'error'
+        this.emitJob(job, install.message)
+        return install
+      }
+      const installed = await waitFor(() => this.isQemuInstalled(), 120_000, 2000)
+      if (!installed) {
+        job.phase = 'error'
+        this.emitJob(job, 'QEMU was downloaded but did not finish installing. Run the installer from the downloads folder manually.')
+        return { ok: false, message: 'QEMU install did not complete.' }
+      }
+      job.phase = 'done'
+      job.total = job.received
+      this.emitJob(job, 'QEMU installed.')
+      return { ok: true, message: 'QEMU installed.' }
+    }
+
+    // The file may already be fully on disk (e.g. after a cancelled run).
+    if (job.info.sizeBytes && existingSize(job.info.destPath) >= job.info.sizeBytes) {
+      job.phase = 'done'
+      job.received = job.total = job.info.sizeBytes
+      this.emitJob(job, 'Already downloaded.')
+      return { ok: true, message: 'Already downloaded.' }
+    }
+
+    const res = await this.stream(job)
+    if (!res.ok) {
+      job.phase = 'error'
+      this.emitJob(job, res.message)
+      return res
+    }
+
+    job.phase = 'done'
+    job.total = job.received
+    this.emitJob(job, 'Finished.')
+    return { ok: true, message: 'Finished.' }
+  }
+
+  cancel(id: DownloadJobId): void {
+    this.jobs[id].cancelled = true
+  }
+
+  private stream(job: JobInfo): Promise<OpResult> {
+    const dest = job.info!.destPath
+    return new Promise((resolve) => {
+      const existing = existingSize(dest)
+      const resumeFrom = existing > 0 ? existing : 0
+      job.received = resumeFrom
+      job.total = resumeFrom
+      job.phase = 'downloading'
+      this.emitJob(job, resumeFrom > 0 ? `Resuming from ${formatBytes(resumeFrom)}…` : 'Downloading…')
+
+      this.activeStreams.set(job.id, job.info!.destPath)
+      let finished = false
+      let attempts = 0
+
+      const fail = (message: string): void => {
+        if (finished) return
+        finished = true
+        this.activeStreams.delete(job.id)
+        resolve({ ok: false, message })
+      }
+
+      const downloadFrom = (url: string, offset: number, depth: number): void => {
+        if (finished) return
+        const mod = url.startsWith('https:') ? https : http
+        const headers: Record<string, string> = { 'User-Agent': UA }
+        const cookie = this.anubis.get(job.id)
+        if (cookie) headers['Cookie'] = cookie
+        if (offset > 0) headers['Range'] = `bytes=${offset}-`
+        const req = mod.get(url, { headers }, (res) => {
+          const status = res.statusCode ?? 0
+          if (status >= 300 && status < 400 && res.headers.location && depth < 5) {
+            res.resume()
+            downloadFrom(res.headers.location, 0, depth + 1)
+            return
+          }
+          if (status !== 200 && status !== 206) {
+            res.resume()
+            fail(`Download failed (HTTP ${status}).`)
+            return
+          }
+          // A 200 means the server ignored the Range header; start over.
+          if (status === 200 && offset > 0) {
+            res.resume()
+            rmSync(dest, { force: true })
+            job.received = 0
+            job.total = 0
+            downloadFrom(url, 0, depth + 1)
+            return
+          }
+          const total = contentLengthFromHeaders(res, offset)
+          if (total > 0) job.total = total
+          res.on('data', (chunk: Buffer) => {
+            if (job.cancelled) {
+              res.destroy()
+              this.activeStreams.delete(job.id)
+              resolve({ ok: false, message: 'Cancelled.' })
+              return
+            }
+            job.received += chunk.length
+            if (job.received % (1024 * 256) < 1024) this.emitJob(job)
+          })
+          const file = createWriteStream(dest, { flags: offset > 0 ? 'a' : 'w' })
+          file.on('error', (e) => fail(`Could not write to disk: ${e.message}`))
+          file.on('finish', () => {
+            if (finished) return
+            finished = true
+            this.activeStreams.delete(job.id)
+            job.total = job.received
+            this.emitJob(job, 'Download complete.')
+            resolve({ ok: true, message: 'Downloaded.' })
+          })
+          res.pipe(file, { end: false })
+          res.on('end', () => {
+            this.activeStreams.delete(job.id)
+            file.end()
+          })
+          res.on('error', (e) => {
+            file.destroy()
+            retryOrFail(`Download interrupted: ${e.message}`)
+          })
+        })
+        req.on('error', (e) => retryOrFail(`Network error: ${e.message}`))
+      }
+
+      /** Retry resumable network failures a few times before giving up. */
+      const retryOrFail = (message: string): void => {
+        if (finished) return
+        attempts += 1
+        if (attempts >= 4 || job.cancelled) {
+          fail(message)
+          return
+        }
+        this.activeStreams.delete(job.id)
+        const at = existingSize(dest)
+        job.received = at
+        job.total = at
+        this.emitJob(job, `Connection dropped, retrying… (${attempts})`)
+        setTimeout(() => {
+          if (job.cancelled || finished) return
+          downloadFrom(job.info!.url, at, 0)
+        }, 800)
+      }
+
+      downloadFrom(job.info!.url, resumeFrom, 0)
+    })
+  }
+}
+
+function existingSize(path: string): number {
+  try {
+    return statSync(path).size
+  } catch {
+    return 0
+  }
+}
+
+/** Total byte count from a 200 or 206 response, if the server sent one. */
+function contentLengthFromHeaders(res: http.IncomingMessage, offset: number): number {
+  if (res.statusCode === 206) {
+    const m = /(\d+|\*)$/.exec(res.headers['content-range'] ?? '')
+    const full = m ? Number(m[1]) : 0
+    if (full > 0) return full
+  }
+  const len = Number(res.headers['content-length'])
+  return Number.isFinite(len) && len > 0 ? len + offset : 0
+}
+
+/**
+ * Runs the NSIS installer silently. A non-elevated app cannot spawn an
+ * installer that requests administrator rights (Windows refuses with
+ * ERROR_ELEVATION_REQUIRED), so on that error the installer is relaunched
+ * elevated — the UAC prompt appears and the install then proceeds.
+ */
+export function installQemuSilent(exePath: string): Promise<OpResult> {
+  return new Promise((resolve) => {
+    let settled = false
+    const settle = (r: OpResult): void => {
+      if (settled) return
+      settled = true
+      resolve(r)
+    }
+    let child: ReturnType<typeof spawn> | null = null
+    try {
+      child = spawn(exePath, ['/S'], { windowsHide: true, stdio: 'ignore' })
+    } catch (e) {
+      settle({ ok: false, message: e instanceof Error ? e.message : String(e) })
+      return
+    }
+    child.on('error', (e) => {
+      if (process.platform === 'win32' && /elevation|740|EACCES/i.test(e.message)) {
+        void installQemuElevated(exePath).then(settle)
+        return
+      }
+      settle({ ok: false, message: `Could not launch the installer: ${e.message}` })
+    })
+    child.on('close', () => settle({ ok: true, message: 'Installer launched.' }))
+  })
+}
+
+/** Launches the installer elevated via PowerShell; waits for it to exit. */
+function installQemuElevated(exePath: string): Promise<OpResult> {
+  return new Promise((resolve) => {
+    const escaped = exePath.replace(/'/g, "''")
+    const child = spawn(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', `Start-Process -FilePath '${escaped}' -ArgumentList '/S' -Wait`],
+      { windowsHide: true, stdio: 'ignore' }
+    )
+    child.on('error', (e) =>
+      resolve({ ok: false, message: `Could not launch the elevated installer: ${e.message}` })
+    )
+    child.on('close', (code) => {
+      resolve({
+        ok: code === 0,
+        message: code === 0 ? 'Installer launched.' : 'The QEMU installer did not complete — was the elevation prompt declined?'
+      })
+    })
+  })
+}
+
+/** Polls a predicate until it returns true or the timeout elapses. */
+export async function waitFor(predicate: () => Promise<boolean>, timeoutMs: number, intervalMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    if (await predicate()) return true
+    if (Date.now() >= deadline) return false
+    await new Promise((r) => setTimeout(r, intervalMs))
+  }
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  const i = Math.min(units.length - 1, Math.floor(Math.log2(bytes) / 10))
+  return `${(bytes / 2 ** (10 * i)).toFixed(i === 0 ? 0 : 1)} ${units[i]}`
+}

@@ -1,0 +1,728 @@
+/**
+ * QEMU detection and VM process management. Detects the qemu-system-aarch64
+ * binary on PATH or in common install folders, reports host capabilities, and
+ * owns the child processes for every running VM.
+ */
+import { EventEmitter } from 'node:events'
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { existsSync, mkdirSync, copyFileSync, statSync, openSync, readSync, closeSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
+import { cpus, totalmem } from 'node:os'
+import net from 'node:net'
+import type { AppConfig, HostInfo, RunningVm, StartResult, VmConfig, VmRuntimeEvent } from '../shared/types'
+import { ACCEL_TCG, EDK2_FIRMWARE, QEMU_BINARY, QEMU_IMG } from './qemuConsts'
+
+export interface QemuDetection {
+  qemuPath: string | null
+  qemuImgPath: string | null
+  qemuVersion: string | null
+  firmwarePath: string | null
+}
+
+/** Common places the official QEMU for Windows installer puts its binaries. */
+function candidateQemuDirs(): string[] {
+  const env = process.env as Record<string, string | undefined>
+  const localAppData = env['LOCALAPPDATA'] ?? ''
+  const userProfile = env['USERPROFILE'] ?? ''
+  const list = [
+    'C:\\Program Files\\qemu',
+    'C:\\Program Files (x86)\\qemu',
+    'C:\\qemu',
+    join(localAppData, 'qemu'),
+    join(userProfile, 'qemu')
+  ]
+  return list
+}
+
+/** Paths to probe, in priority order, for qemu-system-aarch64.exe. */
+export function qemuSearchPaths(custom: string | null): string[] {
+  const out: string[] = []
+  if (custom && custom.trim()) out.push(custom.trim())
+  const env = process.env as Record<string, string | undefined>
+  for (const dir of (env['PATH'] ?? '').split(';')) {
+    if (dir.trim()) out.push(dir.trim())
+  }
+  for (const dir of candidateQemuDirs()) {
+    out.push(dir)
+    out.push(dir)
+  }
+  // De-duplicate while keeping order.
+  return [...new Set(out)]
+}
+
+/** Resolves the full path to a tool inside a QEMU install directory. */
+function toolPath(dir: string, tool: string): string | null {
+  const candidate = existsSync(join(dir, tool)) ? join(dir, tool) : null
+  if (candidate) return candidate
+  // Try the bare file name for anything already reachable via PATH entries.
+  return existsSync(dir) && basename(dir).toLowerCase() === tool.toLowerCase() ? dir : null
+}
+
+/** Runs a command and returns its stdout. Returns null on any failure. */
+async function runForOutput(exe: string, args: string[]): Promise<string | null> {
+  return new Promise((resolve) => {
+    try {
+      const child = spawn(exe, args, { windowsHide: true })
+      let out = ''
+      let done = false
+      const finish = (code: number | null): void => {
+        if (done) return
+        done = true
+        resolve(code === 0 ? out : null)
+      }
+      child.stdout.on('data', (d: Buffer) => {
+        out += d.toString()
+      })
+      child.stderr.on('data', (d: Buffer) => {
+        out += d.toString()
+      })
+      child.on('error', () => finish(1))
+      child.on('close', (code) => finish(code))
+      setTimeout(() => finish(1), 4000)
+    } catch {
+      resolve(null)
+    }
+  })
+}
+
+/** Detects the QEMU binary, qemu-img and the aarch64 UEFI firmware. */
+export async function detectQemu(customPath: string | null): Promise<QemuDetection> {
+  for (const dir of qemuSearchPaths(customPath)) {
+    let qemuPath: string | null = null
+    if (dir.toLowerCase().endsWith('.exe') && basename(dir).toLowerCase() === QEMU_BINARY.toLowerCase()) {
+      qemuPath = dir
+    } else {
+      qemuPath = toolPath(dir, QEMU_BINARY)
+    }
+    if (!qemuPath || !existsSync(qemuPath)) continue
+
+    // A file that exists but cannot run is a partial or broken install —
+    // never report that as "QEMU installed".
+    const version = await runForOutput(qemuPath, ['--version'])
+    const versionLine = (version ?? '').split('\n')[0].trim()
+    if (!versionLine) continue
+
+    const qemuImgPath = toolPath(dirname(qemuPath), QEMU_IMG)
+    let firmwarePath: string | null = null
+    for (const share of [join(dirname(qemuPath), 'share'), join(dirname(qemuPath), '..', 'share')]) {
+      const fw = join(share, EDK2_FIRMWARE)
+      if (existsSync(fw)) {
+        firmwarePath = fw
+        break
+      }
+    }
+    return { qemuPath, qemuImgPath, qemuVersion: versionLine, firmwarePath }
+  }
+  return { qemuPath: null, qemuImgPath: null, qemuVersion: null, firmwarePath: null }
+}
+
+/** Detects whether Windows Hypervisor Platform is enabled via its DLLs. */
+export function whpxAvailable(): boolean {
+  if (process.platform !== 'win32') return false
+  return existsSync('C:\\Windows\\System32\\WinHvPlatform.dll') && existsSync('C:\\Windows\\System32\\WinHvEmulation.dll')
+}
+
+/** Gathers host capability info shown on the Dashboard. */
+export async function gatherHostInfo(config: AppConfig): Promise<HostInfo> {
+  const d = await detectQemu(config.qemuPath)
+  const cpuModel = cpus()[0]?.model ?? null
+  const totalRamMb = Math.round(totalmem() / (1024 * 1024))
+  return {
+    qemuInstalled: d.qemuPath !== null,
+    qemuPath: d.qemuPath,
+    qemuVersion: d.qemuVersion,
+    firmwarePath: d.firmwarePath,
+    whpxAvailable: whpxAvailable(),
+    cpuName: cpuModel,
+    cpuCount: cpus().length,
+    totalRamMb
+  }
+}
+
+/** The resolver path to the firmware given a detection result. */
+export function effectiveFirmware(detection: QemuDetection, vm: VmConfig): string | null {
+  if (vm.firmwarePath) return vm.firmwarePath
+  return detection.firmwarePath
+}
+
+/** Maps an accel mode to the value QEMU's -accel flag expects. */
+export function accelArg(vm: VmConfig): string {
+  switch (vm.accel) {
+    case 'whpx':
+      return 'whpx,kernel-irqchip=off'
+    case 'tcg':
+      return 'tcg'
+    case 'auto':
+    default:
+      return ACCEL_TCG
+  }
+}
+
+/** Escapes a path for use inside a QEMU option value: commas separate
+ *  options, so a literal comma must be doubled. Quotes must NOT be added —
+ *  QEMU on Windows treats them as part of the value. */
+function q(path: string): string {
+  return path.replace(/,/g, ',,')
+}
+
+/** Generates the QEMU argv for a VM. Extra args are taken line by line.
+ *  `unattendIsoPath` is the answer-file ISO attached as a second CD for
+ *  VMs that install Windows by themselves. `isoPath` overrides the VM's
+ *  own ISO (used to boot the ISO the app downloaded). */
+export function buildQemuArgs(
+  vm: VmConfig,
+  firmwarePath: string | null,
+  varsPath: string,
+  accel: string,
+  unattendIsoPath?: string | null,
+  isoPath?: string | null,
+  driversIsoPath?: string | null
+): string[] {
+  const effectiveIso = isoPath ?? vm.isoPath
+  const args: string[] = [
+    '-machine', 'virt',
+    // pauth-impdef=on is required to boot Windows 11 ARM64 under TCG: without it
+    // the guest dead-loops inside the Windows Boot Manager (cdboot.efi). This
+    // matches the documented working recipe (virtio-win / Linaro; "qemu arm64 on
+    // x86"). highmem=on is deliberately omitted to match that recipe.
+    '-cpu', 'max,pauth-impdef=on',
+    '-smp', String(vm.cpus),
+    '-m', String(vm.ramMb)
+  ]
+  args.push('-accel', accel)
+  // A VM that still needs Windows installed boots the ISO first (order=dc).
+  // Once Setup has rebooted - or the user marked the VM installed - the disk
+  // wins (order=c), so an attached ISO can no longer restart Setup forever.
+  args.push('-boot', vm.installed ? 'order=c' : 'order=dc')
+
+  if (firmwarePath) {
+    args.push('-drive', `if=pflash,format=raw,readonly=on,file=${q(firmwarePath)}`)
+    args.push('-drive', `if=pflash,format=raw,file=${q(varsPath)}`)
+  }
+
+  if (vm.display !== 'none') {
+    // ramfb (a simple framebuffer backed by guest RAM) is the display the
+    // documented Windows-on-ARM64 QEMU recipe relies on — virtio-gpu-pci
+    // needs the guest to install the virtio-win GPU driver, which isn't
+    // available during OS installation. QEMU draws the framebuffer directly.
+    args.push('-device', 'ramfb')
+    // For the embedded 'vnc' mode the -display value is appended later by
+    // QemuManager.start (it allocates the VNC port), so skip it here.
+    if (vm.display !== 'vnc') {
+      args.push('-display', vm.display)
+    }
+  } else {
+    args.push('-display', 'none')
+  }
+
+  args.push('-device', 'qemu-xhci')
+  args.push('-device', 'usb-kbd')
+  args.push('-device', 'usb-tablet')
+
+  if (vm.diskCreated && existsSync(vm.diskPath)) {
+    args.push('-drive', `file=${q(vm.diskPath)},if=none,id=hd0,format=qcow2`)
+    args.push('-device', vm.diskInterface === 'usb' ? 'usb-storage,drive=hd0' : 'virtio-blk-pci,drive=hd0')
+  }
+
+  if (effectiveIso && existsSync(effectiveIso)) {
+    args.push('-drive', `file=${q(effectiveIso)},if=none,id=cd0,readonly=on,media=cdrom`)
+    args.push('-device', 'usb-storage,drive=cd0')
+  }
+
+  // Answer-file ISO for the automatic Windows install; harmless on later
+  // boots (Setup only consumes it during an actual install).
+  if (unattendIsoPath && existsSync(unattendIsoPath)) {
+    args.push('-drive', `file=${q(unattendIsoPath)},if=none,id=ud0,readonly=on,media=cdrom`)
+    args.push('-device', 'usb-storage,drive=ud0')
+  }
+
+  // virtio-win drivers ISO, attached as a second CD so Windows Setup can load
+  // the virtio-blk / virtio-net / ramfb drivers during installation (the
+  // documented recipe always supplies this for the installer).
+  if (driversIsoPath && existsSync(driversIsoPath)) {
+    args.push('-drive', `file=${q(driversIsoPath)},if=none,id=vd0,readonly=on,media=cdrom`)
+    args.push('-device', 'usb-storage,drive=vd0')
+  }
+
+  // Optional data-exchange VHDX attached as a second disk.
+  if (vm.vhdxPath && existsSync(vm.vhdxPath)) {
+    args.push('-drive', `file=${q(vm.vhdxPath)},if=none,id=hd1,format=vhdx`)
+    args.push('-device', vm.vhdxInterface === 'usb' ? 'usb-storage,drive=hd1' : 'virtio-blk-pci,drive=hd1')
+  }
+
+  if (vm.network === 'user') {
+    args.push('-nic', 'user,model=virtio-net-pci')
+  }
+
+  for (const line of vm.extraArgs.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    args.push(trimmed)
+  }
+
+  return args
+}
+
+/** Builds the path to a VM's UEFI variable-store file and ensures it exists. */
+export function ensureVarsFile(firmwarePath: string, varsPath: string): void {
+  if (existsSync(varsPath)) return
+  const dir = dirname(varsPath)
+  mkdirSync(dir, { recursive: true })
+  copyFileSync(firmwarePath, varsPath)
+}
+
+/** Creates a qcow2 disk with qemu-img if the tool is available. */
+export async function createDisk(qemuImgPath: string | null, diskPath: string, sizeGb: number): Promise<StartResult> {
+  if (!qemuImgPath || !existsSync(qemuImgPath)) {
+    return { ok: false, message: 'qemu-img.exe was not found. Install QEMU or set its path in Settings.' }
+  }
+  if (existsSync(diskPath)) return { ok: true, message: 'Disk already exists.' }
+  mkdirSync(dirname(diskPath), { recursive: true })
+  const ok = await runForOutput(qemuImgPath, ['create', '-f', 'qcow2', diskPath, `${sizeGb}G`])
+  if (ok === null) return { ok: false, message: `qemu-img failed to create ${basename(diskPath)}.` }
+  return { ok: true, message: `Created ${sizeGb} GB virtual disk.` }
+}
+
+/**
+ * Creates a VHDX image for data exchange between the host and the Windows
+ * guest. VHDX was chosen because Windows mounts it natively on both sides:
+ * the guest via the mount script, the host by double-clicking the file.
+ */
+export async function createVhdx(qemuImgPath: string | null, path: string, sizeGb: number): Promise<StartResult> {
+  if (!qemuImgPath || !existsSync(qemuImgPath)) {
+    return { ok: false, message: 'qemu-img.exe was not found. Install QEMU or set its path in Settings.' }
+  }
+  if (existsSync(path)) return { ok: false, message: 'That VHDX file already exists.' }
+  mkdirSync(dirname(path), { recursive: true })
+  const ok = await runForOutput(qemuImgPath, ['create', '-f', 'vhdx', path, `${sizeGb}G`])
+  if (ok === null) return { ok: false, message: `qemu-img failed to create ${basename(path)}.` }
+  return { ok: true, message: `Created ${sizeGb} GB VHDX image.` }
+}
+
+const BOOT_ARCH_CACHE = new Map<string, 'arm64' | 'x64' | 'unknown'>()
+
+/** Builds a regex that matches an EFI filename inside an ISO's directory
+ *  records, tolerating the encodings real images use: plain ASCII (ISO9660 /
+ *  Rock Ridge, e.g. "BOOTAA64.EFI") and UTF-16LE with a NUL byte between
+ *  characters (UDF 2.50+ directory identifiers as written by Microsoft's
+ *  oscdimg — "B\0O\0O\0T\0A\0A\06\04\0.\0E\0F\0I"). Optional NULs on both
+ *  sides of every character also cover UTF-16BE and padded identifiers. */
+function efiNameRe(name: string): RegExp {
+  const src = [...name]
+    .map((c) => `\\x00?${c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\x00?`)
+    .join('')
+  return new RegExp(src, 'i')
+}
+
+/**
+ * Peeks inside an ISO and reports which UEFI boot loader it ships. Windows
+ * images carry efi\boot\bootaa64.efi (ARM64) or bootx64.efi (x64); matching
+ * those filenames in the directory records is a reliable fingerprint. The whole
+ * file is scanned (UDF Windows ISOs put their EFI records mid-image), and
+ * results are cached per file so repeat boots don't re-read gigabytes.
+ */
+export async function inspectBootArch(isoPath: string): Promise<'arm64' | 'x64' | 'unknown'> {
+  try {
+    const stat = statSync(isoPath)
+    const key = `${isoPath}:${stat.size}:${stat.mtimeMs}`
+    const cached = BOOT_ARCH_CACHE.get(key)
+    if (cached) return cached
+
+    // Windows (UDF) ISOs store EFI directory records and boot files in the
+    // middle of the image, not at the edges, so a head/tail-only scan misses
+    // them. The ISO is scanned in full (results are cached per file, so this
+    // only runs once per ISO on the first boot).
+    const chunkBytes = 4 * 1024 * 1024
+    const spans: Array<[number, number]> = [[0, stat.size]]
+
+    const arm64Re = efiNameRe('bootaa64.efi')
+    const x64Re = efiNameRe('bootx64.efi')
+    let arm64 = false
+    let x64 = false
+    for (const [start, end] of spans) {
+      const fd = openSync(isoPath, 'r')
+      try {
+        let leftover = Buffer.alloc(0)
+        let position = start
+        while (position < end && !(arm64 && x64)) {
+          const len = Math.min(chunkBytes, end - position)
+          const buf = Buffer.alloc(len)
+          readSync(fd, buf, 0, len, position)
+          const acc = Buffer.concat([leftover, buf])
+          const text = acc.toString('latin1')
+          if (!arm64 && arm64Re.test(text)) arm64 = true
+          if (!x64 && x64Re.test(text)) x64 = true
+          leftover = acc.subarray(Math.max(0, acc.length - 32))
+          position += len
+        }
+      } finally {
+        closeSync(fd)
+      }
+      if (arm64 && x64) break
+    }
+
+    const result: 'arm64' | 'x64' | 'unknown' = arm64 ? 'arm64' : x64 ? 'x64' : 'unknown'
+    BOOT_ARCH_CACHE.set(key, result)
+    return result
+  } catch {
+    return 'unknown'
+  }
+}
+
+interface VmProcess {
+  proc: ChildProcessWithoutNullStreams
+  vm: VmConfig
+  startedAt: string
+  stderrTail: string
+  /** VNC port the embedded VM Viewer connects to (display mode 'vnc'). */
+  vncPort: number | null
+  /** Install-time QMP watcher (only for a first Windows boot). */
+  qmpWatch: { stop: () => void } | null
+}
+
+/** Picks a free TCP port for QEMU's QMP monitor socket. */
+function freeTcpPort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer()
+    srv.on('error', reject)
+    srv.listen(0, '127.0.0.1', () => {
+      const address = srv.address()
+      const port = typeof address === 'object' && address ? address.port : 0
+      srv.close(() => resolve(port))
+    })
+  })
+}
+
+/**
+ * Picks a free loopback port in the conventional VNC range (5901..N) and
+ * returns the actual TCP port. QEMU's `-display vnc=host:display` only accepts
+ * a *display number* and binds 5900+display, so we reserve a real port first
+ * and tell QEMU to use `port - 5900` as its display number.
+ */
+async function freeVncPort(): Promise<number> {
+  const MAX_PORTS = 500 // keep the probe bounded (5901..6400)
+  for (let i = 1; i <= MAX_PORTS; i++) {
+    const port = 5900 + i
+    const free = await new Promise<boolean>((resolve) => {
+      const srv = net.createServer()
+      srv.once('error', () => resolve(false))
+      srv.listen(port, '127.0.0.1', () => srv.close(() => resolve(true)))
+    })
+    if (free) return port
+  }
+  throw new Error('No free VNC port available in the 5901..6400 range.')
+}
+
+/**
+ * Drives the automatic Windows install over a VM's QMP socket:
+ *
+ *  - presses Space during the first minutes so the install ISO's "Press any
+ *    key to boot from CD" prompt is never missed;
+ *  - on the first QEMU RESET (Setup restarting after applying the image) it
+ *    switches the machine's boot order to the hard disk and reports it, which
+ *    makes the install continue from the disk instead of re-booting the ISO;
+ *  - stops pressing keys from that moment, so later reboots and the OOBE
+ *    screens are never disturbed.
+ *
+ * QEMU's QMP socket often is not listening in the first seconds under TCG, so
+ * the connection is retried. Every failure is swallowed: a busy port must never
+ * prevent the VM from running.
+ */
+function watchInstallBoot(port: number, onReboot: () => void): { stop: () => void } {
+  const pressWindowMs = 90_000
+  const pressDeadline = Date.now() + pressWindowMs
+  const everyMs = 2000
+  let sock: net.Socket | null = null
+  let stopped = false
+  let greeting = false
+  let sentCap = false
+  let sawReboot = false
+  let attempts = 0
+  let acc = ''
+  let retryTimer: NodeJS.Timeout | null = null
+
+  const send = (obj: unknown): void => {
+    if (sock && !sock.destroyed) sock.write(JSON.stringify(obj) + '\n')
+  }
+
+  const handleEvent = (event: string): void => {
+    if (event !== 'RESET' || sawReboot) return
+    sawReboot = true
+    // Setup has restarted: boot the disk from now on.
+    send({ execute: 'human-monitor-command', arguments: { 'command-line': 'boot_set c' } })
+    onReboot()
+  }
+
+  const connect = (): void => {
+    if (stopped || sock) return
+    const s = net.connect({ port, host: '127.0.0.1' })
+    sock = s
+    greeting = false
+    sentCap = false
+    acc = ''
+    s.setNoDelay(true)
+    s.on('data', (d: Buffer) => {
+      acc += d.toString()
+      // QMP speaks one JSON document per line.
+      let idx = acc.indexOf('\n')
+      while (idx >= 0) {
+        const line = acc.slice(0, idx).trim()
+        acc = acc.slice(idx + 1)
+        idx = acc.indexOf('\n')
+        if (!line.startsWith('{')) continue
+        if (!greeting) greeting = true
+        try {
+          const msg = JSON.parse(line) as { event?: string }
+          if (msg.event) handleEvent(msg.event)
+        } catch {
+          // Ignore anything that is not a whole JSON document.
+        }
+      }
+    })
+    s.on('error', () => {
+      if (sock === s) sock = null
+    })
+    s.on('close', () => {
+      if (sock === s) sock = null
+      if (!stopped && !sawReboot && attempts < 60) {
+        attempts++
+        retryTimer = setTimeout(() => {
+          retryTimer = null
+          connect()
+        }, 2000)
+      }
+    })
+  }
+
+  const tick = (): void => {
+    if (stopped) return
+    if (!sock || sock.destroyed) {
+      connect()
+      return
+    }
+    if (!greeting) return
+    if (!sentCap) {
+      send({ execute: 'qmp_capabilities' })
+      sentCap = true
+    }
+    if (!sawReboot && Date.now() < pressDeadline) {
+      send({ execute: 'human-monitor-command', arguments: { 'command-line': 'sendkey spc' } })
+    }
+  }
+
+  connect()
+  const iv = setInterval(tick, everyMs)
+  return {
+    stop: () => {
+      stopped = true
+      clearInterval(iv)
+      if (retryTimer) clearTimeout(retryTimer)
+      retryTimer = null
+      if (sock) {
+        sock.end()
+        sock = null
+      }
+    }
+  }
+}
+
+/**
+ * Owns all running QEMU processes and streams their output back through an
+ * EventEmitter ('runtime' events carry a VmRuntimeEvent payload).
+ */
+export class QemuManager extends EventEmitter {
+  private processes = new Map<string, VmProcess>()
+  private stopRequested = new Set<string>()
+
+  async start(vm: VmConfig, qemuPath: string, firmwarePath: string | null, varsPath: string, accel: string, isoPath?: string | null, unattendIsoPath?: string | null, driversIsoPath?: string | null): Promise<StartResult> {
+    if (this.processes.has(vm.id)) {
+      return { ok: false, message: 'This VM is already running.' }
+    }
+    if (!existsSync(qemuPath)) {
+      return { ok: false, message: 'qemu-system-aarch64.exe was not found. Install QEMU or set its path in Settings.' }
+    }
+    if (!firmwarePath) {
+      return { ok: false, message: 'The ARM64 UEFI firmware (edk2-aarch64-code.fd) was not found next to QEMU. Reinstall QEMU with its default components.' }
+    }
+    ensureVarsFile(firmwarePath, varsPath)
+
+    const args = buildQemuArgs(vm, firmwarePath, varsPath, accel, unattendIsoPath, isoPath, driversIsoPath)
+    let qmpPort: number | null = null
+    if (vm.os === 'windows11-arm64' && !vm.installed) {
+      // QMP socket so the install can be driven: press the boot prompt key and
+      // switch the machine to disk-boot once Setup restarts. Installed VMs
+      // never need it.
+      try {
+        qmpPort = await freeTcpPort()
+        args.push('-qmp', `tcp:127.0.0.1:${qmpPort},server,nowait`)
+      } catch {
+        qmpPort = null
+      }
+    }
+
+    // Embedded (VM Viewer) display: run QEMU headless and expose its console
+    // over a loopback VNC server. buildQemuArgs leaves the -display entry the
+    // user chose; override it here so 'vnc' never opens a host window. QEMU
+    // binds 5900+display, so pass the display number, not the raw port.
+    let vncPort: number | null = null
+    if (vm.display === 'vnc') {
+      try {
+        vncPort = await freeVncPort()
+        args.push('-display', `vnc=127.0.0.1:${vncPort - 5900}`)
+      } catch {
+        vncPort = null
+      }
+    }
+
+    let proc: ChildProcessWithoutNullStreams
+    try {
+      proc = spawn(qemuPath, args, { windowsHide: false })
+    } catch (e) {
+      return { ok: false, message: e instanceof Error ? e.message : String(e) }
+    }
+    const startedAt = new Date().toISOString()
+    const entry: VmProcess = { proc, vm, startedAt, stderrTail: '', vncPort, qmpWatch: null }
+    this.processes.set(vm.id, entry)
+
+    if (qmpPort !== null) {
+      try {
+        entry.qmpWatch = watchInstallBoot(qmpPort, () => {
+          entry.vm = { ...entry.vm, installed: true }
+          this.emit('runtime', {
+            type: 'installed',
+            vmId: vm.id,
+            message: 'Windows Setup restarted - this VM now boots from its virtual disk.',
+            timestamp: new Date().toISOString()
+          } satisfies VmRuntimeEvent)
+        })
+      } catch {
+        // never block the VM on the install watcher
+      }
+    }
+
+    proc.stdout.on('data', (d: Buffer) => this.emitLog(vm, d.toString(), 'info'))
+    proc.stderr.on('data', (d: Buffer) => {
+      entry.stderrTail = (entry.stderrTail + d.toString()).slice(-2000)
+      this.emitLog(vm, d.toString(), 'info')
+    })
+    proc.on('error', (err) => {
+      this.emit('runtime', {
+        type: 'error',
+        vmId: vm.id,
+        level: 'error',
+        message: `QEMU could not start: ${err.message}`,
+        timestamp: new Date().toISOString()
+      } satisfies VmRuntimeEvent)
+    })
+    proc.on('close', (code) => {
+      entry.qmpWatch?.stop()
+      this.processes.delete(vm.id)
+      const wasStopped = this.stopRequested.delete(vm.id)
+      const timestamp = new Date().toISOString()
+      const elapsedMs = Date.now() - Date.parse(startedAt)
+      if (!wasStopped && elapsedMs < 8000) {
+        const tail = entry.stderrTail.trim()
+        const why = tail ? `:\n${tail.slice(-1200)}` : ' (QEMU produced no output before exiting)'
+        this.emit('runtime', {
+          type: 'error',
+          vmId: vm.id,
+          level: 'error',
+          message: `QEMU stopped during startup (code ${code ?? 0})${why}`,
+          timestamp
+        } satisfies VmRuntimeEvent)
+      } else {
+        this.emit('runtime', {
+          type: 'stopped',
+          vmId: vm.id,
+          message: `QEMU exited with code ${code ?? 0}.`,
+          timestamp
+        } satisfies VmRuntimeEvent)
+      }
+    })
+
+    this.emit('runtime', {
+      type: 'started',
+      vmId: vm.id,
+      message: `Started QEMU (pid ${proc.pid}).`,
+      timestamp: startedAt
+    } satisfies VmRuntimeEvent)
+
+    return { ok: true, message: 'QEMU started.', pid: proc.pid }
+  }
+
+  private emitLog(vm: VmConfig, chunk: string, level: 'info' | 'warn' | 'error'): void {
+    const lines = chunk.split(/\r?\n/).filter((l) => l.trim().length > 0)
+    if (lines.length === 0) return
+    for (const line of lines) {
+      this.emit('runtime', {
+        type: 'log',
+        vmId: vm.id,
+        level,
+        message: line,
+        timestamp: new Date().toISOString()
+      } satisfies VmRuntimeEvent)
+    }
+  }
+
+  async stop(id: string): Promise<StartResult> {
+    const entry = this.processes.get(id)
+    if (!entry) return { ok: false, message: 'That VM is not running.' }
+    return new Promise((resolve) => {
+      const proc = entry.proc
+      this.stopRequested.add(id)
+      const done = (msg: string): void => {
+        this.processes.delete(id)
+        this.emit('runtime', {
+          type: 'stopped',
+          vmId: id,
+          message: msg,
+          timestamp: new Date().toISOString()
+        } satisfies VmRuntimeEvent)
+        resolve({ ok: true, message: msg })
+      }
+      if (process.platform === 'win32' && proc.pid) {
+        const killer = spawn('taskkill', ['/pid', String(proc.pid), '/T', '/F'], { windowsHide: true })
+        killer.on('error', () => {
+          try {
+            proc.kill()
+          } catch {
+            // already gone
+          }
+        })
+        killer.on('close', () => done('QEMU terminated.'))
+      } else {
+        proc.once('close', () => done('QEMU terminated.'))
+        try {
+          proc.kill()
+        } catch {
+          // already gone
+        }
+      }
+    })
+  }
+
+  stopAll(): void {
+    for (const id of [...this.processes.keys()]) {
+      void this.stop(id)
+    }
+  }
+
+  running(): RunningVm[] {
+    return [...this.processes.values()].map((entry) => ({
+      id: entry.vm.id,
+      name: entry.vm.name,
+      pid: entry.proc.pid ?? 0,
+      startedAt: entry.startedAt,
+      vncPort: entry.vncPort
+    }))
+  }
+
+  isRunning(id: string): boolean {
+    return this.processes.has(id)
+  }
+
+  /** Returns the VNC port a running VM listens on for embedded viewing, if any. */
+  vncPortFor(id: string): number | null {
+    return this.processes.get(id)?.vncPort ?? null
+  }
+}

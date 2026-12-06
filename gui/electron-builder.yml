@@ -1,0 +1,25 @@
+appId: com.arm64onx86.app
+productName: ARM64onX86
+directories:
+  buildResources: build
+  output: dist
+files:
+  - out/**
+  - package.json
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  icon: build/icon.png
+  executableName: ARM64onX86
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  artifactName: ARM64onX86-Setup-${version}.${ext}
+portable:
+  artifactName: ARM64onX86-${version}-${arch}.${ext}
+npmRebuild: false

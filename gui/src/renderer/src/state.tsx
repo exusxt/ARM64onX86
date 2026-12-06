@@ -1,0 +1,131 @@
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react'
+import type { AppConfig, HostInfo, RunningVm, SetupEvent, VmConfig } from '../../shared/types'
+
+export type Screen = 'dashboard' | 'vms' | 'downloads' | 'viewer' | 'console' | 'settings'
+
+interface Toast {
+  id: number
+  kind: 'info' | 'error' | 'success'
+  message: string
+}
+
+interface AppState {
+  screen: Screen
+  setScreen: (s: Screen) => void
+  config: AppConfig | null
+  host: HostInfo | null
+  vms: VmConfig[]
+  running: RunningVm[]
+  refresh: () => Promise<void>
+  refreshHost: () => Promise<void>
+  refreshVms: () => Promise<void>
+  refreshRunning: () => Promise<void>
+  createVmOpen: boolean
+  setCreateVmOpen: (open: boolean) => void
+  /** Progress of the one-click Windows setup flow. */
+  setup: SetupEvent
+  setupBusy: boolean
+  runSetup: () => Promise<void>
+  toast: (message: string, kind?: Toast['kind']) => void
+  toasts: Toast[]
+}
+
+const AppContext = createContext<AppState | null>(null)
+
+export function AppProvider({ children }: { children: ReactNode }): ReactElement {
+  const [screen, setScreen] = useState<Screen>('dashboard')
+  const [config, setConfig] = useState<AppConfig | null>(null)
+  const [host, setHost] = useState<HostInfo | null>(null)
+  const [vms, setVms] = useState<VmConfig[]>([])
+  const [running, setRunning] = useState<RunningVm[]>([])
+  const [createVmOpen, setCreateVmOpen] = useState(false)
+  const [setup, setSetup] = useState<SetupEvent>({ phase: 'idle', message: '', progress: null, vmId: null })
+  const [toasts, setToasts] = useState<Toast[]>([])
+  const toastId = useRef(0)
+
+  const refreshHost = useCallback(async () => {
+    setHost(await window.api.detectQemu())
+  }, [])
+
+  const refreshVms = useCallback(async () => {
+    setVms(await window.api.listVms())
+  }, [])
+
+  const refreshRunning = useCallback(async () => {
+    setRunning(await window.api.runningVms())
+  }, [])
+
+  const refresh = useCallback(async () => {
+    setConfig(await window.api.config())
+    await Promise.all([refreshHost(), refreshVms(), refreshRunning()])
+  }, [refreshHost, refreshVms, refreshRunning])
+
+  const toast = useCallback((message: string, kind: Toast['kind'] = 'info') => {
+    const id = ++toastId.current
+    setToasts((t) => [...t, { id, kind, message }])
+    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 5000)
+  }, [])
+
+  const runSetup = useCallback(async () => {
+    const res = await window.api.runSetup()
+    if (!res.ok) toast(res.message, 'error')
+  }, [toast])
+
+  useEffect(() => {
+    void refresh()
+    void window.api.setupStatus().then(setSetup)
+    const offQemu = window.api.onQemuEvent((ev) => {
+      void refreshRunning()
+      if (ev.type === 'error' && ev.message) toast(ev.message, 'error')
+      // The install state changed (or a VM started/stopped): reload the list.
+      if (ev.type === 'installed' || ev.type === 'started' || ev.type === 'stopped') void refreshVms()
+    })
+    const offSetup = window.api.onSetupEvent((ev) => {
+      setSetup(ev)
+      if (ev.phase === 'done') {
+        void refreshVms()
+        void refreshRunning()
+        toast(ev.message, 'success')
+        // Open the embedded console so the install is visible immediately.
+        if (ev.vmId) setScreen('viewer')
+      } else if (ev.phase === 'error' && ev.message) {
+        toast(ev.message, 'error')
+      }
+    })
+    return () => {
+      offQemu()
+      offSetup()
+    }
+  }, [refresh, refreshVms, refreshRunning, toast])
+
+  const value = useMemo<AppState>(
+    () => ({
+      screen,
+      setScreen,
+      config,
+      host,
+      vms,
+      running,
+      refresh,
+      refreshHost,
+      refreshVms,
+      refreshRunning,
+      createVmOpen,
+      setCreateVmOpen,
+      setup,
+      setupBusy: setup.phase === 'checking' || setup.phase === 'qemu' || setup.phase === 'iso' || setup.phase === 'vm' || setup.phase === 'starting',
+      runSetup,
+      toast,
+      toasts
+    }),
+    [screen, config, host, vms, running, refresh, refreshHost, refreshVms, refreshRunning, createVmOpen, setup, runSetup, toast, toasts]
+  )
+
+  return <AppContext.Provider value={value}>{children}</AppContext.Provider>
+}
+
+export function useApp(): AppState {
+  const ctx = useContext(AppContext)
+  if (!ctx) throw new Error('useApp must be used inside <AppProvider>.')
+  return ctx
+}
