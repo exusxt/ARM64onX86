@@ -4,6 +4,10 @@
   "version": "0.1.0",
   "description": "Run Windows 11 ARM64 virtual machines on x86 Windows PCs using QEMU.",
   "homepage": "https://github.com/exusxt/ARM64onX86",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/exusxt/ARM64onX86"
+  },
   "main": "./out/main/index.js",
   "author": "ARM64onX86 contributors",
   "license": "MIT",

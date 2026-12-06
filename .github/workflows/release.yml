@@ -89,7 +89,7 @@ jobs:
         shell: pwsh
         working-directory: .
         run: |
-          $files = Get-ChildItem gui/dist -File | Where-Object { $_.Extension -in '.exe', '.yml' } | Sort-Object Name
+          $files = Get-ChildItem gui/dist -File | Where-Object { $_.Extension -in '.exe', '.yml' -and $_.Name -ne 'builder-debug.yml' } | Sort-Object Name
           if (-not $files) { throw 'electron-builder produced no installers.' }
           $files | ForEach-Object {
             '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
@@ -100,7 +100,7 @@ jobs:
         shell: pwsh
         working-directory: .
         run: |
-          $assets = Get-ChildItem gui/dist -File | Where-Object { $_.Extension -in '.exe', '.yml', '.blockmap' } | ForEach-Object { $_.FullName }
+          $assets = Get-ChildItem gui/dist -File | Where-Object { $_.Extension -in '.exe', '.yml', '.blockmap' -and $_.Name -ne 'builder-debug.yml' } | ForEach-Object { $_.FullName }
           $assets += (Join-Path $PWD 'gui/dist/SHA256SUMS.txt')
           gh release view $env:TAG *> $null
           if ($LASTEXITCODE -eq 0) {
