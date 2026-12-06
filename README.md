@@ -206,15 +206,19 @@ request: `npm ci`, `npm run typecheck`, `npm run build`, and — for `main` —
 an `electron-builder` packaging pass. Build output and the installer are kept
 as workflow artifacts (7 and 14 days).
 
-`.github/workflows/release.yml` turns a tag into a **draft** release:
+`.github/workflows/release.yml` turns a tag into a published release:
 
 1. Bump `version` in `gui/package.json` and commit it.
 2. Tag and push: `git tag v0.2.0` then `git push origin v0.2.0`.
 3. The workflow refuses to build when the tag and `gui/package.json` disagree,
    packages the NSIS installer and the portable `.exe`, writes `SHA256SUMS.txt`
-   and attaches everything to a draft release.
-4. Review the draft on GitHub and publish it. Running the workflow manually with
-   a tag input rebuilds and replaces the assets of an existing release.
+   and creates (or updates) the GitHub release with downloads, requirements and
+   the generated changelog in its notes.
+
+Run the workflow manually with the tag (`gh workflow run release.yml -f
+tag=v0.1.0`) to rebuild an existing release; add `-f draft=true` to produce a
+draft for review instead, and publish it later with `gh release edit v0.1.0
+--draft=false`.
 
 The installers are unsigned, so Windows SmartScreen warns on first launch until
 a code-signing certificate is added.

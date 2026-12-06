@@ -1,8 +1,8 @@
 name: Release
 
 # Tag a commit with vX.Y.Z (matching gui/package.json) to build the Windows
-# installers and attach them to a draft GitHub release. The draft is created on
-# purpose: nothing is published until a maintainer reviews and publishes it.
+# installers and attach them to a published GitHub release. Dispatch the
+# workflow with draft=true to rebuild into a draft for review instead.
 on:
   push:
     tags: ['v*']
@@ -12,6 +12,11 @@ on:
         description: Existing tag to (re)build and upload, e.g. v0.1.0
         required: true
         type: string
+      draft:
+        description: Keep the release as a draft instead of publishing it
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -127,13 +132,17 @@ jobs:
           $notes += $changelog
           Set-Content release-notes.md -Value ($notes -join "`n") -Encoding utf8
 
+          $draftArgs = @()
+          if ('${{ inputs.draft }}' -eq 'true') { $draftArgs = @('--draft') }
+
           gh release view $env:TAG *> $null
           if ($LASTEXITCODE -eq 0) {
             Write-Host 'Release already exists - replacing its assets and notes.'
             gh release upload $env:TAG @assets --clobber
             gh release edit $env:TAG --notes-file release-notes.md
+            if ($draftArgs.Count -gt 0) { gh release edit $env:TAG --draft }
           } else {
-            gh release create $env:TAG @assets --draft --title "ARM64onX86 $env:VERSION" --notes-file release-notes.md
+            gh release create $env:TAG @assets @draftArgs --title "ARM64onX86 $env:VERSION" --notes-file release-notes.md
           }
           if ($LASTEXITCODE -ne 0) { throw 'Publishing the release failed.' }
 
