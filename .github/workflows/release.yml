@@ -79,7 +79,10 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
-      - name: Build and package
+      - name: Build
+        run: npm run build
+
+      - name: Package
         run: npx electron-builder --win --publish never
 
       - name: Checksums
