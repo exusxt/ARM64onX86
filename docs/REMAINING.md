@@ -46,13 +46,14 @@ app window instead of a separate QEMU window.
    loopback. Add `zrle`/`tight` decoding (or RLE) and skip unchanged frames.
 6. **Console features.** No clipboard, no zoom/fit-to-window, no full-screen,
    no reconnect backoff UI, no multi-monitor, no cursor shape handling.
-7. **Packaging.** `electron-builder.yml` and an icon exist, but there is no
-   signed installer, no auto-update, and no uninstaller that removes a QEMU
-   install the app performed.
+7. **Packaging.** `electron-builder.yml`, an icon and the CI/release workflows
+   exist and produce NSIS + portable builds, but nothing is code-signed (so
+   SmartScreen warns), there is no auto-update, and no uninstaller that removes
+   a QEMU install the app performed.
 8. **Downloads.** Resume works per file but integrity is not checked (hash or
    server ETag) and an interrupted ISO is re-validated only by size.
-9. **Tests and CI.** No unit tests for arg building / RFB framing / answer-file
-   generation and no pipeline running `typecheck` + `build`.
+9. **Tests.** CI runs `typecheck`, `build` and a packaging pass, but there are no
+   unit tests for arg building / RFB framing / answer-file generation yet.
 10. **Localisation.** UI is English-only, no i18n scaffolding.
 11. **VM management.** No snapshots, disk resize, export/import or clone.
 12. **Screenshots.** `docs/screens.png` was removed (it never existed); capture

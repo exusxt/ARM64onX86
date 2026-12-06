@@ -1,5 +1,7 @@
 # ARM64onX86
 
+[![CI](https://github.com/exusxt/ARM64onX86/actions/workflows/ci.yml/badge.svg)](https://github.com/exusxt/ARM64onX86/actions/workflows/ci.yml)
+
 Run **Windows 11 on ARM64** virtual machines on **x86 / x64 Windows PCs**, using
 QEMU's full-system emulation. ARM64onX86 is a small desktop app that handles
 the awkward parts for you:
@@ -196,6 +198,26 @@ npm run dist:win    # package an installer with electron-builder
 > Electron's postinstall scripts were not run. Run the scripts manually with
 > `node node_modules/electron/install.js` (see above); esbuild's binary is
 > resolved automatically by Vite on first build.
+
+## CI and releases
+
+`.github/workflows/ci.yml` runs on every push to `main` and on every pull
+request: `npm ci`, `npm run typecheck`, `npm run build`, and — for `main` —
+an `electron-builder` packaging pass. Build output and the installer are kept
+as workflow artifacts (7 and 14 days).
+
+`.github/workflows/release.yml` turns a tag into a **draft** release:
+
+1. Bump `version` in `gui/package.json` and commit it.
+2. Tag and push: `git tag v0.2.0` then `git push origin v0.2.0`.
+3. The workflow refuses to build when the tag and `gui/package.json` disagree,
+   packages the NSIS installer and the portable `.exe`, writes `SHA256SUMS.txt`
+   and attaches everything to a draft release.
+4. Review the draft on GitHub and publish it. Running the workflow manually with
+   a tag input rebuilds and replaces the assets of an existing release.
+
+The installers are unsigned, so Windows SmartScreen warns on first launch until
+a code-signing certificate is added.
 
 ## Troubleshooting
 

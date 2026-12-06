@@ -1,0 +1,120 @@
+name: Release
+
+# Tag a commit with vX.Y.Z (matching gui/package.json) to build the Windows
+# installers and attach them to a draft GitHub release. The draft is created on
+# purpose: nothing is published until a maintainer reviews and publishes it.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to (re)build and upload, e.g. v0.1.0
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: '22'
+  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+defaults:
+  run:
+    working-directory: gui
+
+jobs:
+  release:
+    name: Build and publish installers
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: gui/package-lock.json
+
+      - name: Cache Electron and electron-builder binaries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/AppData/Local/electron/Cache
+            ~/AppData/Local/electron-builder/Cache
+          key: electron-${{ runner.os }}-${{ hashFiles('gui/package-lock.json') }}
+
+      # The tag is the version of record. Refuse to build when it and
+      # gui/package.json disagree, otherwise the installers would be named
+      # after a version that is not the one being released.
+      - name: Resolve and verify version
+        shell: pwsh
+        working-directory: .
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if ($env:TAG -notmatch '^v(\d+\.\d+\.\d+)$') {
+            throw "Release tags must look like v1.2.3 (got '$env:TAG')."
+          }
+          $version = $Matches[1]
+          $pkg = Get-Content gui/package.json -Raw | ConvertFrom-Json
+          if ($pkg.version -ne $version) {
+            throw "gui/package.json says $($pkg.version) but the tag is $env:TAG. Bump the version, commit, and re-tag."
+          }
+          "VERSION=$version" >> $env:GITHUB_ENV
+          "TAG=$env:TAG" >> $env:GITHUB_ENV
+          Write-Host "Building ARM64onX86 $version"
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build and package
+        run: npx electron-builder --win --publish never
+
+      - name: Checksums
+        shell: pwsh
+        working-directory: .
+        run: |
+          $files = Get-ChildItem gui/dist -File | Where-Object { $_.Extension -in '.exe', '.yml' } | Sort-Object Name
+          if (-not $files) { throw 'electron-builder produced no installers.' }
+          $files | ForEach-Object {
+            '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
+          } | Set-Content gui/dist/SHA256SUMS.txt -Encoding ascii
+          Get-Content gui/dist/SHA256SUMS.txt
+
+      - name: Create draft release
+        shell: pwsh
+        working-directory: .
+        run: |
+          $assets = Get-ChildItem gui/dist -File | Where-Object { $_.Extension -in '.exe', '.yml', '.blockmap' } | ForEach-Object { $_.FullName }
+          $assets += (Join-Path $PWD 'gui/dist/SHA256SUMS.txt')
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host 'Release already exists - uploading the rebuilt assets.'
+            gh release upload $env:TAG @assets --clobber
+          } else {
+            gh release create $env:TAG @assets --draft --generate-notes --title "ARM64onX86 $env:VERSION"
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'Publishing the release failed.' }
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ARM64onX86-${{ env.VERSION }}
+          path: |
+            gui/dist/*.exe
+            gui/dist/*.yml
+            gui/dist/SHA256SUMS.txt
+          retention-days: 30
+          if-no-files-found: error
