@@ -1,0 +1,21 @@
+# Categorises the notes GitHub generates for a release (used by
+# .github/workflows/release.yml via the generate-notes API).
+changelog:
+  exclude:
+    labels:
+      - skip-changelog
+  categories:
+    - title: Fixes
+      labels:
+        - bug
+        - fix
+    - title: Features
+      labels:
+        - enhancement
+        - feature
+    - title: Documentation
+      labels:
+        - documentation
+    - title: Other changes
+      labels:
+        - '*'

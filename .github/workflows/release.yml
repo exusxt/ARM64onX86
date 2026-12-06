@@ -102,12 +102,38 @@ jobs:
         run: |
           $assets = Get-ChildItem gui/dist -File | Where-Object { $_.Extension -in '.exe', '.yml', '.blockmap' -and $_.Name -ne 'builder-debug.yml' } | ForEach-Object { $_.FullName }
           $assets += (Join-Path $PWD 'gui/dist/SHA256SUMS.txt')
+
+          # Release notes: a fixed header (downloads, requirements, install
+          # note) followed by GitHub's generated changelog, so the body is not
+          # just a bare 'Full Changelog' link.
+          $changelog = gh api "repos/$env:GITHUB_REPOSITORY/releases/generate-notes" -f tag_name=$env:TAG -q .body
+          if ($LASTEXITCODE -ne 0) { throw 'Could not generate release notes.' }
+          $notes = @(
+            "Windows 11 ARM64 virtual machines on x86 Windows PCs, built from tag $env:TAG.",
+            "",
+            "## Downloads",
+            "- ARM64onX86-Setup-$env:VERSION.exe - NSIS installer (recommended), per-user install with a selectable folder.",
+            "- ARM64onX86-$env:VERSION-x64.exe - portable build, nothing to install.",
+            "- SHA256SUMS.txt - checksums, verify with Get-FileHash <file> -Algorithm SHA256.",
+            "",
+            "## Requirements",
+            "Windows 10/11 on x64, 8 GB RAM recommended, ~16 GB free disk. QEMU and the Windows 11 ARM64 ISO are downloaded by the app on first run.",
+            "",
+            "## Install note",
+            "The build is not code-signed yet, so SmartScreen warns on first launch: choose More info, then Run anyway.",
+            "",
+            "## Changes"
+          )
+          $notes += $changelog
+          Set-Content release-notes.md -Value ($notes -join "`n") -Encoding utf8
+
           gh release view $env:TAG *> $null
           if ($LASTEXITCODE -eq 0) {
-            Write-Host 'Release already exists - uploading the rebuilt assets.'
+            Write-Host 'Release already exists - replacing its assets and notes.'
             gh release upload $env:TAG @assets --clobber
+            gh release edit $env:TAG --notes-file release-notes.md
           } else {
-            gh release create $env:TAG @assets --draft --generate-notes --title "ARM64onX86 $env:VERSION"
+            gh release create $env:TAG @assets --draft --title "ARM64onX86 $env:VERSION" --notes-file release-notes.md
           }
           if ($LASTEXITCODE -ne 0) { throw 'Publishing the release failed.' }
 
