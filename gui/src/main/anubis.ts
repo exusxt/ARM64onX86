@@ -55,6 +55,25 @@ function rawGet(url: string, headers: Record<string, string> = {}, maxBytes: num
   })
 }
 
+/** GET asking for a single byte: some origins answer HEAD with 405/403 or no
+ *  Content-Length, but do report the full size in Content-Range. */
+function rawRangeProbe(url: string, cookie: string | null): Promise<RawResponse> {
+  return new Promise((resolve, reject) => {
+    const doReq = url.startsWith('https:') ? httpsRequest : httpRequest
+    const headers: Record<string, string> = {
+      'User-Agent': ANUBIS_UA,
+      Connection: 'close',
+      Range: 'bytes=0-0'
+    }
+    if (cookie) headers['Cookie'] = cookie
+    const req = doReq(url, { method: 'GET', headers }, (res) => {
+      res.resume()
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.alloc(0) }))
+    })
+    req.on('error', reject)
+  })
+}
+
 /** HEAD request without following redirects; `Connection: close` avoids
  *  keep-alive socket reuse that some Anubis-protected origins drop. */
 function rawHead(url: string, cookie: string | null): Promise<RawResponse> {
@@ -86,6 +105,14 @@ export async function headUrl(url: string, cookie: string | null): Promise<numbe
   return null
 }
 
+/** Total size from a `Content-Range: bytes 0-0/12345` header, if present. */
+function totalFromContentRange(value: string | null | undefined): number | null {
+  if (!value) return null
+  const m = /\/(\d+)\s*$/.exec(value)
+  const total = m ? Number(m[1]) : 0
+  return Number.isFinite(total) && total > 0 ? total : null
+}
+
 async function headUrlOnce(url: string, cookie: string | null): Promise<number | null> {
   for (let depth = 0; depth < 5; depth++) {
     const res = await rawHead(url, cookie)
@@ -94,13 +121,20 @@ async function headUrlOnce(url: string, cookie: string | null): Promise<number |
       continue
     }
     if (res.status === 200 || res.status === 206) {
-      if (res.status === 206) {
-        const m = /(\d+|\*)$/.exec(res.headers['content-range'] ?? '')
-        const full = m ? Number(m[1]) : 0
-        if (full > 0) return full
-      }
+      const fromRange = totalFromContentRange(res.headers['content-range'])
+      if (fromRange) return fromRange
       const len = Number(res.headers['content-length'])
-      return Number.isFinite(len) && len > 0 ? len : null
+      if (Number.isFinite(len) && len > 1) return len
+      // HEAD answered without a usable length: ask for one byte instead,
+      // which makes the origin report the whole size in Content-Range.
+      const probe = await rawRangeProbe(url, cookie)
+      if (probe.status === 200 || probe.status === 206) {
+        const ranged = totalFromContentRange(probe.headers['content-range'])
+        if (ranged) return ranged
+        const probed = Number(probe.headers['content-length'])
+        return Number.isFinite(probed) && probed > 1 ? probed : null
+      }
+      return null
     }
     return null
   }

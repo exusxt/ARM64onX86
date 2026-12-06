@@ -78,6 +78,9 @@ const api = {
   windowMinimize: (): Promise<void> => ipcRenderer.invoke('win:minimize'),
   windowToggleMaximize: (): Promise<boolean> => ipcRenderer.invoke('win:toggleMaximize'),
   windowIsMaximized: (): Promise<boolean> => ipcRenderer.invoke('win:isMaximized'),
+  /** Native fullscreen, used by the VM viewer; Escape leaves it. */
+  windowIsFullScreen: (): Promise<boolean> => ipcRenderer.invoke('win:isFullScreen'),
+  windowSetFullScreen: (value: boolean): Promise<boolean> => ipcRenderer.invoke('win:setFullScreen', value),
   windowClose: (): Promise<void> => ipcRenderer.invoke('win:close'),
 
   // Subscriptions; both return an unsubscribe function for React effects.
@@ -85,6 +88,11 @@ const api = {
     const listener = (_e: IpcRendererEvent, maximized: boolean): void => cb(maximized)
     ipcRenderer.on('win:maximized', listener)
     return () => ipcRenderer.removeListener('win:maximized', listener)
+  },
+  onWindowFullScreen: (cb: (fullScreen: boolean) => void): (() => void) => {
+    const listener = (_e: IpcRendererEvent, fullScreen: boolean): void => cb(fullScreen)
+    ipcRenderer.on('win:fullScreen', listener)
+    return () => ipcRenderer.removeListener('win:fullScreen', listener)
   },
   onQemuEvent: (cb: (ev: VmRuntimeEvent) => void): (() => void) => {
     const listener = (_e: IpcRendererEvent, ev: VmRuntimeEvent): void => cb(ev)

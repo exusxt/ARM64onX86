@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactElement } from 'react'
-import { Monitor, Square } from 'lucide-react'
+import { Maximize2, Minimize2, Monitor, Square } from 'lucide-react'
 import type { RunningVm, VncStatus } from '../../../shared/types'
 import { Card, Pill } from '../components/Ui'
 import { useApp } from '../state'
@@ -91,10 +91,24 @@ function rfbButtons(domButtons: number): number {
  * handled in the canvas's natural pixel space and scaled for display with CSS,
  * so the framebuffer rects map 1:1 to source pixels.
  */
-function VncCanvas({ vmId }: { vmId: string }): ReactElement {
+function VncCanvas({ vmId, fullScreen, onToggleFullScreen }: { vmId: string; fullScreen: boolean; onToggleFullScreen: () => void }): ReactElement {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const stateRef = useRef<CanvasState | null>(null)
   const [status, setStatus] = useState<VncStatus>({ vmId, connected: false, width: 0, height: 0 })
+
+  // Leaving is deliberately obvious: Escape closes full screen, and the hint
+  // stays in the corner until the VM canvas gets the keyboard.
+  useEffect(() => {
+    if (!fullScreen) return
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        onToggleFullScreen()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [fullScreen, onToggleFullScreen])
 
   useEffect(() => {
     const offFrame = window.api.onVncFrame((frame) => {
@@ -164,16 +178,24 @@ function VncCanvas({ vmId }: { vmId: string }): ReactElement {
   }
 
   return (
-    <div className="relative">
-      <div className="flex items-center justify-between gap-2 px-1 pb-2">
+    <div className={fullScreen ? 'fixed inset-0 z-50 flex flex-col' : 'relative'} style={fullScreen ? { background: '#000' } : undefined}>
+      <div
+        className={fullScreen ? 'flex shrink-0 items-center justify-between gap-2 px-3 py-2' : 'flex items-center justify-between gap-2 px-1 pb-2'}
+        style={fullScreen ? { background: 'var(--a64-deep)', borderBottom: '1px solid var(--a64-border)' } : undefined}
+      >
         <div className="flex items-center gap-2 text-xs" style={{ color: 'var(--a64-muted)' }}>
           <Monitor size={14} />
           <span>{status.connected ? `${status.width} × ${status.height}` : status.message ?? 'No feed'}</span>
+          {fullScreen && <span>· press Esc to leave full screen</span>}
         </div>
+        <button className="btn-ghost" onClick={onToggleFullScreen} title={fullScreen ? 'Leave full screen (Esc)' : 'Full screen'}>
+          {fullScreen ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+          {fullScreen ? 'Leave full screen' : 'Full screen'}
+        </button>
       </div>
       <canvas
         ref={canvasRef}
-        className={`w-full rounded-lg border ${status.connected ? '' : 'hidden'}`}
+        className={`border ${status.connected ? '' : 'hidden'} ${fullScreen ? 'm-auto h-full w-auto max-w-full flex-1 rounded-none border-0 object-contain' : 'w-full rounded-lg'}`}
         style={{
           borderColor: 'var(--a64-border)',
           background: '#000',
@@ -204,6 +226,32 @@ function VncCanvas({ vmId }: { vmId: string }): ReactElement {
 
 export default function Viewer(): ReactElement {
   const { running, refreshRunning, toast } = useApp()
+  /** Id of the VM shown full screen, or null. */
+  const [fullScreenId, setFullScreenId] = useState<string | null>(null)
+
+  // The window is frameless, so full screen is a native window state: the VM
+  // fills the whole screen with no title bar, and Esc (or the button) returns.
+  async function toggleFullScreen(vmId: string): Promise<void> {
+    const next = fullScreenId === vmId ? null : vmId
+    setFullScreenId(next)
+    await window.api.windowSetFullScreen(next !== null)
+  }
+
+  // Leaving full screen any other way (a window-manager shortcut, the VM
+  // stopping) must restore the layout too, or the canvas keeps covering the
+  // whole window.
+  useEffect(() => {
+    const off = window.api.onWindowFullScreen((value) => {
+      if (!value) setFullScreenId(null)
+    })
+    return off
+  }, [])
+  useEffect(() => {
+    if (fullScreenId && !running.some((v) => v.id === fullScreenId)) setFullScreenId(null)
+  }, [running, fullScreenId])
+  // Never leave the window full screen behind (or on another screen), even
+  // when the user navigates away from the viewer.
+  useEffect(() => () => void window.api.windowSetFullScreen(false), [])
 
   async function stop(vm: RunningVm): Promise<void> {
     const r = await window.api.stopVm(vm.id)
@@ -243,9 +291,14 @@ export default function Viewer(): ReactElement {
                   <Square size={13} /> Stop
                 </button>
               </div>
-              <VncCanvas vmId={vm.id} />
+              <VncCanvas
+                vmId={vm.id}
+                fullScreen={fullScreenId === vm.id}
+                onToggleFullScreen={() => void toggleFullScreen(vm.id)}
+              />
               <p className="mt-2 text-xs" style={{ color: 'var(--a64-muted)' }}>
-                Click inside the canvas to give it keyboard focus, then type normally.
+                Click inside the canvas to give it keyboard focus, then type normally. Full screen shows the VM alone;
+                press Esc to leave it.
               </p>
             </section>
           ))}

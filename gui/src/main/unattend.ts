@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Unattended Windows install for the VM.
  *
  * When a VM is created with "automatic setup", the app builds a small ISO that
@@ -6,8 +6,10 @@
  * the QEMU guest tools on its own:
  *
  *   - autounattend.xml            automated install: local admin account,
- *                                 skip OOBE/account screens, then run the
- *                                 guest-tools installer at first logon.
+ *                                 skip OOBE/account screens. Specialize
+ *                                 runs the installer as SYSTEM and first
+ *                                 logon runs it once more, then reboots
+ *                                 into a desktop that needs no input.
  *   - install-guest-tools.ps1     silent offline install of the drivers + the
  *                                 QEMU guest agent from this very ISO.
  *   - virtio-win-guest-tools.exe  the installer payload (when downloaded).
@@ -246,7 +248,7 @@ function answerFile(vm: VmConfig, virtioDrivers: boolean): string {
           <Order>1</Order>
           <Description>Finish driver install and reboot once</Description>
           <RequiresUserInput>false</RequiresUserInput>
-          <CommandLine>powershell.exe -NoProfile -ExecutionPolicy Bypass -Command &quot;foreach ($d in 'D','E','F','G','H','I','J') { $f = Join-Path ($d + ':\\') '${INSTALL_SCRIPT}'; if (Test-Path -LiteralPath $f) { &amp; $f; break } }&quot;</CommandLine>
+          <CommandLine>powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command &quot;foreach ($d in 'D','E','F','G','H','I','J') { $f = Join-Path ($d + ':\\') '${INSTALL_SCRIPT}'; if (Test-Path -LiteralPath $f) { &amp; $f -Console; break } }&quot;</CommandLine>
         </SynchronousCommand>
       </FirstLogonCommands>
     </component>
@@ -288,8 +290,24 @@ if ((Test-Path -LiteralPath $exe) -and -not (Test-Path -LiteralPath $ga)) {
   }
 }
 
+$Console = $args -contains '-Console'
 if ($NoReboot -or (Test-Path -LiteralPath $marker)) { exit 0 }
 Set-Content -LiteralPath $marker -Value 'done'
+if ($Console) {
+  # First logon: log the result, sign the desktop in automatically once more
+  # and reboot into the finished install, so the user lands on a ready
+  # Windows with the drivers and the guest agent already running.
+  try {
+    $log = 'C:\\ProgramData\\ARM64onX86\\setup.log'
+    "drivers+guest-tools finished $(Get-Date -Format o); guest-agent=" + (Test-Path -LiteralPath $ga) | Out-File -Append -FilePath $log
+    $Winlogon = 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon'
+    Set-ItemProperty -Path $Winlogon -Name 'AutoAdminLogon' -Value '1'
+    Set-ItemProperty -Path $Winlogon -Name 'DefaultUserName' -Value '$user'
+    Set-ItemProperty -Path $Winlogon -Name 'DefaultPassword' -Value '$pass'
+  } catch {}
+  shutdown.exe /r /t 30 /c "ARM64onX86 finished installing drivers"
+  exit 0
+}
 shutdown.exe /r /t 20 /c "ARM64onX86 finished installing drivers"
 exit 0
 `

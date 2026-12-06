@@ -166,7 +166,7 @@ export interface LogEntry {
 
 /** Streamed QEMU runtime events, pushed from main to the renderer. */
 export interface VmRuntimeEvent {
-  type: 'log' | 'started' | 'stopped' | 'error' | 'installed'
+  type: 'log' | 'started' | 'stopped' | 'error' | 'installed' | 'guestAgent'
   vmId: string
   level?: 'info' | 'warn' | 'error'
   message?: string
@@ -174,7 +174,7 @@ export interface VmRuntimeEvent {
 }
 
 /** Steps of the one-click "set everything up and install Windows" flow. */
-export type SetupPhase = 'idle' | 'checking' | 'qemu' | 'iso' | 'vm' | 'starting' | 'done' | 'error'
+export type SetupPhase = 'idle' | 'checking' | 'qemu' | 'iso' | 'tools' | 'vm' | 'starting' | 'done' | 'error'
 
 /** Progress of the automatic setup flow, pushed main -> renderer. */
 export interface SetupEvent {

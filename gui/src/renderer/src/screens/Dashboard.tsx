@@ -10,6 +10,7 @@ const SETUP_STEPS: Array<{ phase: SetupPhase; label: string }> = [
   { phase: 'checking', label: 'Check QEMU, the Windows image and the VM library' },
   { phase: 'qemu', label: 'Install QEMU for Windows' },
   { phase: 'iso', label: 'Get the Windows 11 ARM64 ISO' },
+  { phase: 'tools', label: 'Fetch the virtio drivers and QEMU guest tools' },
   { phase: 'vm', label: 'Create the virtual machine and its disk' },
   { phase: 'starting', label: 'Boot the unattended Windows Setup' }
 ]

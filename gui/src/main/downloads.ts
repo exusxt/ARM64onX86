@@ -54,7 +54,23 @@ async function headContentLength(url: string): Promise<number | null> {
   try {
     const res = await fetch(url, { method: 'HEAD', headers: { 'User-Agent': UA } })
     const len = Number(res.headers.get('content-length'))
-    return Number.isFinite(len) && len > 0 ? len : null
+    if (Number.isFinite(len) && len > 1) return len
+    return await rangeContentLength(url)
+  } catch {
+    return null
+  }
+}
+
+/** Some CDNs answer HEAD without a length (or reject it); one ranged byte
+ *  makes them report the full size in Content-Range instead. */
+async function rangeContentLength(url: string): Promise<number | null> {
+  try {
+    const res = await fetch(url, { headers: { 'User-Agent': UA, Range: 'bytes=0-0' } })
+    const total = Number(/\/(\d+)\s*$/.exec(res.headers.get('content-range') ?? '')?.[1] ?? 0)
+    await res.body?.cancel()
+    if (Number.isFinite(total) && total > 0) return total
+    const len = Number(res.headers.get('content-length'))
+    return Number.isFinite(len) && len > 1 ? len : null
   } catch {
     return null
   }
@@ -274,6 +290,28 @@ export interface ResolveResult {
   info?: DownloadInfo
 }
 
+/** Is a downloaded file still what the vendor publishes? */
+export interface DownloadProbe {
+  id: DownloadJobId
+  status: 'current' | 'outdated' | 'missing'
+  /** Human-readable verdict, e.g. "A newer version is available (7.1 MB)." */
+  message: string
+  /** File already on disk for this job, if any. */
+  localPath: string | null
+  localSize: number
+  /** File the vendor offers today, if it could be read. */
+  remoteName: string | null
+  remoteSize: number | null
+}
+
+export interface EnsureResult {
+  ok: boolean
+  /** True when something was actually downloaded/installed. */
+  changed: boolean
+  message: string
+  probe: DownloadProbe
+}
+
 interface JobInfo {
   id: DownloadJobId
   title: string
@@ -423,6 +461,86 @@ export class DownloadManager extends EventEmitter {
     return null
   }
 
+  /** Compares what is on disk with what the vendors currently publish, so the
+   *  app can say whether QEMU, the Windows image, the drivers and the guest
+   *  tools are up to date instead of silently reusing stale files. */
+  async probe(id: DownloadJobId, locale: string): Promise<DownloadProbe> {
+    const job = this.jobs[id]
+    const known = job.info?.destPath && this.fileUsable(job.info.destPath) ? job.info.destPath : null
+    const localPath = known ?? this.scanExisting(id)
+    let localSize = 0
+    if (localPath) {
+      try {
+        localSize = statSync(localPath).size
+      } catch {
+        localSize = 0
+      }
+    }
+    let remoteName: string | null = null
+    let remoteSize: number | null = null
+    try {
+      if (id === 'qemu') {
+        const r = await resolveQemuInstaller()
+        remoteName = r.fileName
+        remoteSize = r.sizeBytes
+      } else if (id === 'win11') {
+        const r = await resolveWindows11Iso(locale)
+        remoteName = r.fileName
+        remoteSize = await headContentLength(r.url)
+      } else {
+        const url = id === 'guest-tools' ? GUEST_TOOLS : VIRTIO_WIN_ISO
+        remoteName = id === 'guest-tools' ? GUEST_TOOLS_EXE : 'virtio-win.iso'
+        const cookie = await getAnubisCookie(url)
+        if (cookie) {
+          this.anubis.set(id, cookie)
+          remoteSize = await headUrl(url, cookie)
+        }
+      }
+    } catch {
+      // Offline or the vendor changed the page: fall back to what we have.
+    }
+    const installed = id === 'qemu' ? await this.isQemuInstalled() : false
+    const recorded = localPath ? basename(localPath) : null
+    let status: DownloadProbe['status'] = 'current'
+    if (id === 'qemu') {
+      if (!installed) status = 'missing'
+      else if (remoteName && recorded && recorded !== remoteName) status = 'outdated'
+    } else if (!localPath || localSize === 0) {
+      status = 'missing'
+    } else if (id === 'win11') {
+      // Microsoft renames each new build, so the image is judged by size: a
+      // file clearly smaller than what is offered today is stale or partial.
+      if (remoteSize && localSize < remoteSize * 0.99) status = 'outdated'
+    } else if (remoteSize && Math.abs(localSize - remoteSize) > 1) {
+      status = 'outdated'
+    }
+    const sizeText = remoteSize ? formatBytes(remoteSize) : null
+    const message =
+      status === 'missing'
+        ? id === 'qemu' && installed
+          ? 'QEMU is installed.'
+          : 'Not downloaded yet.'
+        : status === 'outdated'
+          ? `A newer version is available${sizeText ? ` (${sizeText})` : ''}.`
+          : `Up to date${sizeText ? ` (${sizeText})` : ''}.`
+    return { id, status, message, localPath, localSize, remoteName, remoteSize }
+  }
+
+  /** Probes a job and, when it is missing or stale, downloads it. Used by the
+   *  automatic setup so every piece the install needs is present and current. */
+  async ensureCurrent(id: DownloadJobId, locale: string): Promise<EnsureResult> {
+    const before = await this.probe(id, locale)
+    if (before.status === 'current') return { ok: true, changed: false, message: before.message, probe: before }
+    // A stale file must go, otherwise the streamer resumes into the old bytes.
+    if (before.status === 'outdated' && before.localPath) rmSync(before.localPath, { force: true })
+    // Always resolve the current link: a re-download must never reuse the
+    // stale URL/name of the file we just deleted.
+    const resolved = await this.resolve(id, locale, true)
+    if (!resolved.ok) return { ok: false, changed: false, message: resolved.message, probe: before }
+    const started = await this.start(id)
+    return { ok: started.ok, changed: started.ok, message: started.message, probe: before }
+  }
+
   status(id: DownloadJobId): DownloadEvent {
     const job = this.jobs[id]
     const base: DownloadEvent = { id, phase: job.phase, receivedBytes: job.received, totalBytes: job.total }
@@ -438,9 +556,11 @@ export class DownloadManager extends EventEmitter {
   }
 
   /** Finds the download URL and target file name for a job. */
-  async resolve(id: DownloadJobId, locale: string): Promise<ResolveResult> {
+  async resolve(id: DownloadJobId, locale: string, fresh = false): Promise<ResolveResult> {
     const job = this.jobs[id]
     job.phase = 'resolving'
+    const keepInfo = job.info
+    if (fresh) job.info = null
     job.received = 0
     job.total = 0
     job.cancelled = false
@@ -511,6 +631,7 @@ export class DownloadManager extends EventEmitter {
       return { ok: true, message: 'Resolved.', info }
     } catch (e) {
       job.phase = 'error'
+      if (fresh) job.info = keepInfo
       this.emitJob(job, e instanceof Error ? e.message : String(e))
       return { ok: false, message: e instanceof Error ? e.message : String(e) }
     }
@@ -529,6 +650,12 @@ export class DownloadManager extends EventEmitter {
     // claiming "done".
     if (id === 'qemu') {
       const fileFull = job.info.sizeBytes ? existingSize(job.info.destPath) >= job.info.sizeBytes : false
+      if (await this.isQemuInstalled() && job.info.sizeBytes === null) {
+        // Installed and we cannot compare versions (vendor listing offline).
+        job.phase = 'done'
+        this.emitJob(job, 'QEMU is already installed.')
+        return { ok: true, message: 'QEMU is already installed.' }
+      }
       if (!fileFull) {
         const res = await this.stream(job)
         if (!res.ok) {

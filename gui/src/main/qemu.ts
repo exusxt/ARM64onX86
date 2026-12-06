@@ -422,16 +422,24 @@ async function freeVncPort(): Promise<number> {
  *    switches the machine's boot order to the hard disk and reports it, which
  *    makes the install continue from the disk instead of re-booting the ISO;
  *  - stops pressing keys from that moment, so later reboots and the OOBE
- *    screens are never disturbed.
+ *    screens are never disturbed;
+ *  - after the install, asks the QEMU guest agent (installed on the answer ISO)
+ *    whether it is up: that is the proof the unattended guest-tools install
+ *    really ran, because the user is meant to get a Windows that needs
+ *    nothing else.
  *
  * QEMU's QMP socket often is not listening in the first seconds under TCG, so
  * the connection is retried. Every failure is swallowed: a busy port must never
- * prevent the VM from running.
+ * prevent the VM from running, and the agent may simply be absent.
  */
-function watchInstallBoot(port: number, onReboot: () => void): { stop: () => void } {
+function watchInstallBoot(port: number, onReboot: () => void, onAgentReady?: () => void): { stop: () => void } {
   const pressWindowMs = 90_000
   const pressDeadline = Date.now() + pressWindowMs
   const everyMs = 2000
+  /** Do not ping the guest agent for the first while after the reboot:
+   *  Windows is still applying the image and has no agent yet. */
+  const agentFirstPingAt = Date.now() + 3 * 60 * 1000
+  let agentReady = false
   let sock: net.Socket | null = null
   let stopped = false
   let greeting = false
@@ -472,8 +480,12 @@ function watchInstallBoot(port: number, onReboot: () => void): { stop: () => voi
         if (!line.startsWith('{')) continue
         if (!greeting) greeting = true
         try {
-          const msg = JSON.parse(line) as { event?: string }
+          const msg = JSON.parse(line) as { event?: string; id?: string; return?: unknown; error?: unknown }
           if (msg.event) handleEvent(msg.event)
+          if (msg.id === 'a64-guest-ping' && msg.error === undefined && msg.return) {
+            agentReady = true
+            onAgentReady?.()
+          }
         } catch {
           // Ignore anything that is not a whole JSON document.
         }
@@ -507,6 +519,12 @@ function watchInstallBoot(port: number, onReboot: () => void): { stop: () => voi
     }
     if (!sawReboot && Date.now() < pressDeadline) {
       send({ execute: 'human-monitor-command', arguments: { 'command-line': 'sendkey spc' } })
+      return
+    }
+    if (sawReboot && onAgentReady && !agentReady && Date.now() > agentFirstPingAt) {
+      // QMP answers in order, so an error here means the guest has no agent;
+      // a success (also carried in the same line) means the agent is up.
+      send({ execute: 'guest-ping', id: 'a64-guest-ping' })
     }
   }
 
@@ -586,15 +604,25 @@ export class QemuManager extends EventEmitter {
 
     if (qmpPort !== null) {
       try {
-        entry.qmpWatch = watchInstallBoot(qmpPort, () => {
-          entry.vm = { ...entry.vm, installed: true }
-          this.emit('runtime', {
-            type: 'installed',
-            vmId: vm.id,
-            message: 'Windows Setup restarted - this VM now boots from its virtual disk.',
-            timestamp: new Date().toISOString()
-          } satisfies VmRuntimeEvent)
-        })
+        entry.qmpWatch = watchInstallBoot(
+          qmpPort,
+          () => {
+            entry.vm = { ...entry.vm, installed: true }
+            this.emit('runtime', {
+              type: 'installed',
+              vmId: vm.id,
+              message: 'Windows Setup restarted - this VM now boots from its virtual disk.',
+              timestamp: new Date().toISOString()
+            } satisfies VmRuntimeEvent)
+          },
+          () =>
+            this.emit('runtime', {
+              type: 'guestAgent',
+              vmId: vm.id,
+              message: 'Guest tools are up: the QEMU guest agent answered inside Windows.',
+              timestamp: new Date().toISOString()
+            } satisfies VmRuntimeEvent)
+        )
       } catch {
         // never block the VM on the install watcher
       }

@@ -32,6 +32,9 @@ interface AppState {
   toasts: Toast[]
 }
 
+/** Phases during which the setup card stays open with live progress. */
+const SETUP_BUSY_PHASES: SetupEvent['phase'][] = ['checking', 'qemu', 'iso', 'tools', 'vm', 'starting']
+
 const AppContext = createContext<AppState | null>(null)
 
 export function AppProvider({ children }: { children: ReactNode }): ReactElement {
@@ -82,6 +85,9 @@ export function AppProvider({ children }: { children: ReactNode }): ReactElement
       if (ev.type === 'error' && ev.message) toast(ev.message, 'error')
       // The install state changed (or a VM started/stopped): reload the list.
       if (ev.type === 'installed' || ev.type === 'started' || ev.type === 'stopped') void refreshVms()
+      // The unattended install of the drivers + guest tools is done: say so,
+      // since the user is not supposed to do anything else.
+      if (ev.type === 'guestAgent' && ev.message) toast(ev.message, 'success')
     })
     const offSetup = window.api.onSetupEvent((ev) => {
       setSetup(ev)
@@ -129,7 +135,7 @@ export function AppProvider({ children }: { children: ReactNode }): ReactElement
       setCreateVmOpen,
       setup,
       setupLog,
-      setupBusy: setup.phase === 'checking' || setup.phase === 'qemu' || setup.phase === 'iso' || setup.phase === 'vm' || setup.phase === 'starting',
+      setupBusy: SETUP_BUSY_PHASES.includes(setup.phase),
       runSetup,
       toast,
       toasts
