@@ -363,30 +363,49 @@ export function buildQemuArgs(
     args.push('-device', vm.diskInterface === 'usb' ? 'usb-storage,drive=hd0' : 'virtio-blk-pci,drive=hd0')
   }
 
+  // CD-ROM wiring. Setup resolves an install source through the ARC path of
+  // the drive it found it on, and a USB CD reports as
+  // [MULTI(0)DISK(0)CDROM(0)]: WinPE frequently cannot turn that into a drive
+  // letter ("unable to convert ARC path ... to NT path; status=0x80070002"),
+  // so install.wim is never found and the install aborts at the partition page
+  // with 0x80070001 - 0x40030. Each CD is therefore offered twice: on USB,
+  // which EDK2 always boots from, and on SATA, whose PCI ARC path always
+  // resolves. removable=on makes the emulated drive report media the way a
+  // real USB DVD drive does, which cdrom.sys needs to assign a drive letter.
+  let ahciPort = 0
+  let ahciAdded = false
+  const addSataCdrom = (path: string, id: string): void => {
+    if (!ahciAdded) {
+      args.push('-device', 'ich9-ahci,id=ahci0')
+      ahciAdded = true
+    }
+    args.push('-drive', `file=${q(path)},if=none,id=${id},readonly=on,media=cdrom`)
+    args.push('-device', `ide-cd,drive=${id},bus=ahci0.${ahciPort}`)
+    ahciPort += 1
+  }
+  const addCdrom = (path: string, id: string): void => {
+    args.push('-drive', `file=${q(path)},if=none,id=${id},readonly=on,media=cdrom`)
+    args.push('-device', `usb-storage,drive=${id},removable=on`)
+    addSataCdrom(path, `${id}s`)
+  }
+
   if (effectiveIso && existsSync(effectiveIso)) {
-    args.push('-drive', `file=${q(effectiveIso)},if=none,id=cd0,readonly=on,media=cdrom`)
-    args.push('-device', 'usb-storage,drive=cd0')
+    addCdrom(effectiveIso, 'cd0')
   }
 
   // Answer-file ISO for the automatic Windows install; harmless on later
-  // boots (Setup only consumes it during an actual install). It is offered
-  // twice, because Windows Setup looks for Autounattend.xml on every CD-ROM
-  // drive and a USB CD only appears once WinPE has brought up USB mass
-  // storage: the SATA copy rides on storahci/cdrom.sys, which WinPE always has.
+  // boots (Setup only consumes it during an actual install).
   if (unattendIsoPath && existsSync(unattendIsoPath)) {
-    args.push('-drive', `file=${q(unattendIsoPath)},if=none,id=ud0,readonly=on,media=cdrom`)
-    args.push('-device', 'usb-storage,drive=ud0')
-    args.push('-drive', `file=${q(unattendIsoPath)},if=none,id=ud1,readonly=on,media=cdrom`)
-    args.push('-device', 'ich9-ahci,id=ahci0')
-    args.push('-device', 'ide-cd,drive=ud1,bus=ahci0.2')
+    addCdrom(unattendIsoPath, 'ud0')
   }
 
   // virtio-win drivers ISO, attached as a second CD so Windows Setup can load
   // the virtio-blk / virtio-net / ramfb drivers during installation (the
-  // documented recipe always supplies this for the installer).
+  // documented recipe always supplies this for the installer). Setup only
+  // browses it for drivers, so the USB copy is enough.
   if (driversIsoPath && existsSync(driversIsoPath)) {
     args.push('-drive', `file=${q(driversIsoPath)},if=none,id=vd0,readonly=on,media=cdrom`)
-    args.push('-device', 'usb-storage,drive=vd0')
+    args.push('-device', 'usb-storage,drive=vd0,removable=on')
   }
 
   // Optional data-exchange VHDX attached as a second disk.
