@@ -27,7 +27,7 @@ interface AppState {
   /** Timestamped lines of the running setup flow, newest last. */
   setupLog: string[]
   setupBusy: boolean
-  runSetup: () => Promise<void>
+  runSetup: (options?: { whpxEnabled?: boolean }) => Promise<void>
   toast: (message: string, kind?: Toast['kind']) => void
   toasts: Toast[]
 }
@@ -89,10 +89,13 @@ export function AppProvider({ children }: { children: ReactNode }): ReactElement
     setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 5000)
   }, [])
 
-  const runSetup = useCallback(async () => {
-    const res = await window.api.runSetup()
-    if (!res.ok) toast(res.message, 'error')
-  }, [toast])
+  const runSetup = useCallback(
+    async (options?: { whpxEnabled?: boolean }) => {
+      const res = await window.api.runSetup(options)
+      if (!res.ok) toast(res.message, 'error')
+    },
+    [toast]
+  )
 
   useEffect(() => {
     void refresh()

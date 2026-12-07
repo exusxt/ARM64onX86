@@ -10,6 +10,7 @@ import { Store, defaultVm, ensureCredentials } from './vms'
 import {
   QemuManager,
   accelArg,
+  effectiveAccel,
   createDisk,
   createVhdx,
   describeStartupExit,
@@ -185,13 +186,20 @@ function recordQemuBuild(): void {
  * each expensive step is skipped when it is already done, so the flow can be
  * restarted safely after a failure.
  */
-async function runAutomaticSetup(): Promise<StartResult> {
+async function runAutomaticSetup(options?: { whpxEnabled?: boolean }): Promise<StartResult> {
   if (setupRunning) return { ok: false, message: 'Automatic setup is already running.' }
   if (!store || !manager || !downloads) return { ok: false, message: 'The app is still starting up.' }
   setupRunning = true
   setupVmId = null
   try {
     let cfg = store.loadConfig()
+    // The user chose whether to use WHPX right before setup started; remember it
+    // so the setting survives a restart and later VMs agree with this one.
+    if (typeof options?.whpxEnabled === 'boolean' && options.whpxEnabled !== cfg.whpxEnabled) {
+      cfg = { ...cfg, whpxEnabled: options.whpxEnabled }
+      store.saveConfig(cfg)
+      mainWindow?.webContents.send('host:changed')
+    }
     emitSetup({
       phase: 'checking',
       message: 'Checking QEMU, the Windows 11 image, the guest tools and the VM library…',
@@ -256,9 +264,12 @@ async function runAutomaticSetup(): Promise<StartResult> {
 
     emitSetup({ phase: 'vm', message: 'Preparing the virtual machine…', progress: null, vmId: null })
     let vm = store.listVms().find((v) => v.os === 'windows11-arm64' && v.diskCreated && existsSync(v.diskPath)) ?? null
+    // 'auto' means "whatever the host allows", so the VM follows the toggle the
+    // user just picked; an explicit per-VM choice is left alone.
+    const accel: VmConfig['accel'] = cfg.whpxEnabled ? 'whpx' : 'tcg'
     if (!vm) {
       const fresh = ensureCredentials(defaultVm(cfg, 'Windows 11 ARM64', 'windows11-arm64'))
-      vm = { ...fresh, isoPath: iso, display: 'vnc', unattended: true }
+      vm = { ...fresh, isoPath: iso, display: 'vnc', unattended: true, accel }
       const disk = await createDisk(det.qemuImgPath, vm.diskPath, vm.diskSizeGb)
       if (!disk.ok) return setupFailed(disk.message)
       vm = { ...vm, diskCreated: true }
@@ -270,12 +281,14 @@ async function runAutomaticSetup(): Promise<StartResult> {
         ...vm,
         isoPath: vm.isoPath ?? iso,
         display: 'vnc',
-        unattended: vm.os === 'windows11-arm64' ? true : vm.unattended
+        unattended: vm.os === 'windows11-arm64' ? true : vm.unattended,
+        accel
       }
       if (
         patched.isoPath !== vm.isoPath ||
         patched.display !== vm.display ||
-        patched.unattended !== vm.unattended
+        patched.unattended !== vm.unattended ||
+        patched.accel !== vm.accel
       ) {
         store.saveVm(patched)
       }
@@ -405,9 +418,9 @@ async function startVmById(id: string): Promise<StartResult> {
   }
   // QEMU aborts with "invalid accelerator whpx" when its build has no WHPX, but
   // the Windows APIs existing made the app offer it. Say what to change instead.
-  if (vm.accel === 'whpx' && !(await whpxAvailable(det.qemuPath))) {
+  if (effectiveAccel(vm, cfg.whpxEnabled) === 'whpx' && !(await whpxAvailable(det.qemuPath))) {
     return fail(
-      'This QEMU build has no WHPX support, so hardware acceleration cannot be used. Edit the VM and set Acceleration to Auto (TCG), or install a QEMU build with WHPX.'
+      'This QEMU build has no WHPX support, so hardware acceleration cannot be used. Edit the VM and set Acceleration to TCG, or install a QEMU build with WHPX.'
     )
   }
   // Detection can accept an install from its firmware alone when --version does
@@ -482,7 +495,16 @@ async function startVmById(id: string): Promise<StartResult> {
       `automatic setup is off for this VM (unattended=${vm.unattended}, ISO=${isoPath ? 'attached' : 'none'}), so no answer file is attached`
     )
   }
-  return manager!.start(vm, det.qemuPath, effectiveFirmware(det, vm), store!.varsPath(vm), accelArg(vm), isoPath, unattendIso, driversIso)
+  return manager!.start(
+    vm,
+    det.qemuPath,
+    effectiveFirmware(det, vm),
+    store!.varsPath(vm),
+    accelArg(vm, cfg.whpxEnabled),
+    isoPath,
+    unattendIso,
+    driversIso
+  )
 }
 
 /** Enables or disables the WHPX optional feature and refreshes the host tile. */
@@ -536,7 +558,9 @@ function registerIpc(): void {
   })
 
   // Automatic (one-click) setup: QEMU + Windows ISO + VM + unattended boot.
-  ipcMain.handle('setup:run', (): Promise<StartResult> => runAutomaticSetup())
+  ipcMain.handle('setup:run', (_e, options?: { whpxEnabled?: boolean }): Promise<StartResult> =>
+    runAutomaticSetup(options)
+  )
   ipcMain.handle('setup:status', (): SetupEvent => lastSetup)
 
   // Creates the qcow2 disk (if missing) and then saves the VM definition.

@@ -8,6 +8,7 @@ export default function SettingsScreen(): ReactElement {
   const { config, host, refreshHost, refresh, toast } = useApp()
   const [qemuPath, setQemuPath] = useState<string | null>(null)
   const [defaultVmDir, setDefaultVmDir] = useState('')
+  const [whpxEnabled, setWhpxEnabled] = useState(false)
   const [busy, setBusy] = useState(false)
   const [loaded, setLoaded] = useState(false)
   const [update, setUpdate] = useState<UpdateStatus | null>(null)
@@ -17,6 +18,7 @@ export default function SettingsScreen(): ReactElement {
     if (config) {
       setQemuPath(config.qemuPath)
       setDefaultVmDir(config.defaultVmDir)
+      setWhpxEnabled(config.whpxEnabled)
       setLoaded(true)
     }
   }, [config])
@@ -42,7 +44,8 @@ export default function SettingsScreen(): ReactElement {
       qemuAutoDetected: true,
       win11IsoPath: config?.win11IsoPath ?? null,
       downloadPaths: config?.downloadPaths ?? {},
-      qemuBuild: config?.qemuBuild ?? null
+      qemuBuild: config?.qemuBuild ?? null,
+      whpxEnabled
     }
     setBusy(true)
     try {
@@ -105,6 +108,28 @@ export default function SettingsScreen(): ReactElement {
             )}
           </div>
         </div>
+      </Card>
+
+      <Card title="Acceleration">
+        <label className="flex items-start gap-3 rounded-lg border px-3 py-2.5 text-sm" style={{ borderColor: 'var(--a64-border)', background: 'var(--a64-panel2)' }}>
+          <input
+            type="checkbox"
+            className="mt-0.5"
+            checked={whpxEnabled}
+            onChange={(e) => {
+              setWhpxEnabled(e.target.checked)
+              void save()
+            }}
+          />
+          <span>
+            <span className="font-medium">Use WHPX (Windows Hypervisor Platform)</span>
+            <span className="mt-0.5 block text-xs" style={{ color: 'var(--a64-muted)' }}>
+              {whpxEnabled
+                ? 'VMs are started with WHPX. Automatic setup asks again unless you opted out, and the Dashboard tile installs the feature.'
+                : 'VMs are started with TCG (multi-threaded). WHPX cannot virtualise an ARM64 guest on an x86 PC, so this stays off unless you ask for it.'}
+            </span>
+          </span>
+        </label>
       </Card>
 
       <Card title="Virtual machines">

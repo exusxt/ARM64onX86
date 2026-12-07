@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, copyFileSync, statSync, openSync, readSync, clos
 import { basename, dirname, join } from 'node:path'
 import { cpus, totalmem } from 'node:os'
 import net from 'node:net'
-import type { AppConfig, HostInfo, RunningVm, StartResult, VmConfig, VmRuntimeEvent } from '../shared/types'
+import type { AccelMode, AppConfig, HostInfo, RunningVm, StartResult, VmConfig, VmRuntimeEvent } from '../shared/types'
 import { ACCEL_TCG, EDK2_FIRMWARE, QEMU_BINARY, QEMU_IMG } from './qemuConsts'
 import { getWhpxState } from './whpx'
 
@@ -286,14 +286,25 @@ export function effectiveFirmware(detection: QemuDetection, vm: VmConfig): strin
   return detection.firmwarePath
 }
 
-/** Maps an accel mode to the value QEMU's -accel flag expects. */
-export function accelArg(vm: VmConfig): string {
-  switch (vm.accel) {
+/**
+ * Which accelerator a VM will really use, given the host preference.
+ *
+ * 'auto' means "use WHPX when the host says so, otherwise TCG". Turning WHPX off
+ * in the app therefore also overrides a VM that was created while it was on,
+ * instead of leaving every old VM on a slower, nested-hypervisor path.
+ */
+export function effectiveAccel(vm: VmConfig, whpxEnabled: boolean): AccelMode {
+  if (vm.accel === 'tcg') return 'tcg'
+  if (vm.accel === 'whpx' || vm.accel === 'auto') return whpxEnabled ? 'whpx' : 'tcg'
+  return 'tcg'
+}
+
+/** Maps a VM (and the host preference) to the value QEMU's -accel flag expects. */
+export function accelArg(vm: VmConfig, whpxEnabled = false): string {
+  switch (effectiveAccel(vm, whpxEnabled)) {
     case 'whpx':
       return 'whpx,kernel-irqchip=off'
     case 'tcg':
-      return 'tcg'
-    case 'auto':
     default:
       return ACCEL_TCG
   }

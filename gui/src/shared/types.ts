@@ -249,6 +249,10 @@ export interface AppConfig {
   /** Build date (YYYYMMDD) of the QEMU installer the app last installed, used
    *  to tell whether a newer official Windows build has been published. */
   qemuBuild: string | null
+  /** Honour the host's WHPX (Windows Hypervisor Platform) when a VM asks for
+   *  automatic acceleration. Off by default: WHPX cannot virtualise an ARM64
+   *  guest on an x86 host, so TCG stays the working choice unless asked. */
+  whpxEnabled: boolean
 }
 
 /** A downloadable resource shown on the Downloads screen. */

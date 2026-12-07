@@ -28,7 +28,7 @@ const api = {
   setVmInstalled: (id: string, installed: boolean): Promise<OpResult> => ipcRenderer.invoke('vms:setInstalled', id, installed),
 
   // Automatic one-click setup (QEMU + ISO + VM + unattended install).
-  runSetup: (): Promise<StartResult> => ipcRenderer.invoke('setup:run'),
+  runSetup: (options?: { whpxEnabled?: boolean }): Promise<StartResult> => ipcRenderer.invoke('setup:run', options),
   setupStatus: (): Promise<SetupEvent> => ipcRenderer.invoke('setup:status'),
 
   // VM lifecycle.

@@ -33,7 +33,8 @@ export class Store {
         qemuAutoDetected: raw.qemuAutoDetected !== false,
         win11IsoPath: typeof raw.win11IsoPath === 'string' ? raw.win11IsoPath : null,
         downloadPaths: raw.downloadPaths && typeof raw.downloadPaths === 'object' ? (raw.downloadPaths as AppConfig['downloadPaths']) : {},
-        qemuBuild: typeof raw.qemuBuild === 'string' ? raw.qemuBuild : null
+        qemuBuild: typeof raw.qemuBuild === 'string' ? raw.qemuBuild : null,
+        whpxEnabled: raw.whpxEnabled === true
       }
     } catch {
       return {
@@ -42,7 +43,8 @@ export class Store {
         qemuAutoDetected: true,
         win11IsoPath: null,
         downloadPaths: {},
-        qemuBuild: null
+        qemuBuild: null,
+        whpxEnabled: false
       }
     }
   }

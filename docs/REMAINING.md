@@ -33,6 +33,11 @@ moved again. The list below is what is still open.
   /all /norestart`, refuses while a VM runs, and reports the restart. It needs
   an elevated app and the exact state can only be read elevated; unelevated it
   is inferred from `WinHvPlatform.dll`.
+- **WHPX usage is a user choice.** Automatic setup asks TCG or WHPX before it
+  starts (skippable for the session), Settings keeps the answer as
+  `config.whpxEnabled`, and `effectiveAccel()` turns a VM's `auto` into the
+  chosen accelerator, so turning the switch off also takes VMs created earlier
+  off a nested-hypervisor path. VM rows show which accelerator they will use.
 
 ## Still missing
 
