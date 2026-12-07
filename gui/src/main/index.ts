@@ -14,6 +14,7 @@ import {
   createVhdx,
   describeStartupExit,
   detectQemu,
+  findMissingDlls,
   effectiveFirmware,
   gatherHostInfo,
   inspectBootArch,
@@ -50,7 +51,10 @@ function qemuCannotRunMessage(qemuPath: string, run: QemuRun): string {
   const code = run.code !== null ? ` (code ${run.code}, 0x${(run.code >>> 0).toString(16).toUpperCase()})` : ''
   const cause = describeStartupExit(run.code) ?? 'Reinstall QEMU from the Downloads screen.'
   const printed = run.output.trim() ? ` It printed: ${run.output.trim().slice(-300)}` : ''
-  return `QEMU is installed at ${qemuPath} but does not start on this PC${code}. ${cause}${printed}`
+  // 0xC0000135 is "a DLL is missing": name the ones Windows cannot resolve.
+  const missing = run.code !== null && run.code >>> 0 === 0xc0000135 ? findMissingDlls(qemuPath) : []
+  const missingText = missing.length > 0 ? ` Missing: ${missing.slice(0, 8).join(', ')}.` : ''
+  return `QEMU is installed at ${qemuPath} but does not start on this PC${code}. ${cause}${missingText}${printed}`
 }
 
 function fail(message: string): StartResult {

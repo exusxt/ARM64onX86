@@ -5,7 +5,7 @@
  */
 import { EventEmitter } from 'node:events'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { existsSync, mkdirSync, copyFileSync, statSync, openSync, readSync, closeSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, copyFileSync, statSync, openSync, readSync, closeSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { cpus, totalmem } from 'node:os'
 import net from 'node:net'
@@ -526,6 +526,88 @@ export async function inspectBootArch(isoPath: string): Promise<'arm64' | 'x64' 
   } catch {
     return 'unknown'
   }
+}
+
+/** DLL names a PE image imports. Null when the file is not a usable PE image. */
+function peImportNames(file: string): string[] | null {
+  try {
+    const b = readFileSync(file)
+    if (b.length < 0x40 || b.readUInt16LE(0) !== 0x5a4d) return null
+    const pe = b.readUInt32LE(0x3c)
+    if (pe + 24 > b.length || b.readUInt32LE(pe) !== 0x00004550) return null
+    const numSections = b.readUInt16LE(pe + 6)
+    const optSize = b.readUInt16LE(pe + 20)
+    const opt = pe + 24
+    const dirOff = opt + (b.readUInt16LE(opt) === 0x20b ? 112 : 96)
+    const importRva = b.readUInt32LE(dirOff + 8)
+    if (!importRva) return []
+    const sections: Array<{ va: number; rawSize: number; rawPtr: number }> = []
+    const secStart = opt + optSize
+    for (let i = 0; i < numSections; i++) {
+      const s = secStart + i * 40
+      if (s + 40 > b.length) break
+      sections.push({ va: b.readUInt32LE(s + 12), rawSize: b.readUInt32LE(s + 16), rawPtr: b.readUInt32LE(s + 20) })
+    }
+    const toOffset = (rva: number): number => {
+      for (const s of sections) {
+        if (rva >= s.va && rva < s.va + Math.max(s.rawSize, 1)) return s.rawPtr + (rva - s.va)
+      }
+      return -1
+    }
+    const readName = (rva: number): string => {
+      const start = toOffset(rva)
+      if (start < 0) return ''
+      let end = start
+      while (end < b.length && b[end] !== 0) end++
+      return b.toString('latin1', start, end)
+    }
+    const descriptor = toOffset(importRva)
+    if (descriptor < 0) return []
+    const names: string[] = []
+    for (let d = descriptor; d + 20 <= b.length; d += 20) {
+      const nameRva = b.readUInt32LE(d + 12)
+      const firstThunk = b.readUInt32LE(d + 16)
+      if (!nameRva && !firstThunk) break
+      const name = readName(nameRva)
+      if (name) names.push(name)
+    }
+    return names
+  } catch {
+    return null
+  }
+}
+
+/** DLLs QEMU needs that Windows cannot find: not next to the exe and not in
+ *  System32. Windows API sets (api-ms-win-*, ext-ms-*) are supplied by the OS
+ *  itself and skipped. Used to turn a bare 0xC0000135 into a file name. */
+export function findMissingDlls(exePath: string): string[] {
+  const dir = dirname(exePath)
+  const system32 = join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32')
+  const local = new Map<string, string>()
+  try {
+    for (const name of readdirSync(dir)) local.set(name.toLowerCase(), join(dir, name))
+  } catch {
+    // A folder that cannot be listed simply yields no candidates.
+  }
+  const missing = new Set<string>()
+  const visited = new Set<string>()
+  const queue = [exePath]
+  while (queue.length > 0) {
+    const file = queue.pop() as string
+    const key = file.toLowerCase()
+    if (visited.has(key)) continue
+    visited.add(key)
+    for (const name of peImportNames(file) ?? []) {
+      if (/^(api|ext)-ms-win-/i.test(name)) continue
+      const match = local.get(name.toLowerCase())
+      if (match) {
+        queue.push(match)
+        continue
+      }
+      if (!existsSync(join(system32, name))) missing.add(name)
+    }
+  }
+  return [...missing].sort()
 }
 
 /** Explains the Windows NTSTATUS codes a QEMU child reports when it dies
