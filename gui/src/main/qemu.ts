@@ -85,8 +85,10 @@ function candidateBinary(entry: string): string | null {
   return toolPath(entry, QEMU_BINARY)
 }
 
-/** Runs a command and returns its stdout. Returns null on any failure. */
-async function runForOutput(exe: string, args: string[], timeoutMs = 4000): Promise<string | null> {
+/** Runs a command and returns its stdout. Returns null on any failure, unless
+ *  `anyExit` is set: some of QEMU's help probes ("-vnc help") print what is
+ *  wanted and still exit with status 1. */
+async function runForOutput(exe: string, args: string[], timeoutMs = 4000, anyExit = false): Promise<string | null> {
   return new Promise((resolve) => {
     try {
       const child = spawn(exe, args, { windowsHide: true })
@@ -95,7 +97,7 @@ async function runForOutput(exe: string, args: string[], timeoutMs = 4000): Prom
       const finish = (code: number | null): void => {
         if (done) return
         done = true
-        resolve(code === 0 ? out : null)
+        resolve(code === 0 || (anyExit && out.trim().length > 0) ? out : null)
       }
       child.stdout.on('data', (d: Buffer) => {
         out += d.toString()
@@ -603,6 +605,10 @@ export function findMissingDlls(exePath: string): string[] {
 export function describeStartupExit(raw: number | null): string | null {
   if (raw === null) return null
   switch (raw >>> 0) {
+    case 0x1:
+    case 0xff:
+      // QEMU usage errors exit 1: usually an option this build does not know.
+      return 'QEMU rejected its command line (see the message above). The option in the app that produced it has to be dropped, or QEMU updated.'
     case 0xc0000135:
       return 'Windows could not find QEMU\'s DLLs, so it never started. Reinstall QEMU from the Downloads screen, or check that antivirus did not remove files from its folder.'
     case 0xc0000142:
@@ -652,6 +658,44 @@ function freeTcpPort(): Promise<number> {
   })
 }
 
+/**
+ * Builds the `-display` value for the embedded console: QEMU runs headless and
+ * serves the framebuffer over loopback VNC. `-display vnc=host:display` takes a
+ * *display number* and binds 5900+display, so the real port is converted back.
+ *
+ * The option list is filtered against what the binary itself reports through
+ * `-vnc help`: QEMU 11 removed 'lossless', and an unknown parameter makes QEMU
+ * reject the entire -display value and exit, so a newer QEMU must not make the
+ * app unable to start any VM at all.
+ */
+export function vncDisplayArg(port: number, preferred: string[], supported: string[] | null = null): string {
+  const allowed = supported ? new Set(supported.map((s) => s.replace(/=.*$/, ''))) : null
+  const opts = allowed ? preferred.filter((o) => allowed.has(o.replace(/=.*$/, ''))) : preferred
+  return [`vnc=127.0.0.1:${port - 5900}`, ...opts].join(',')
+}
+
+/**
+ * Reads the VNC option names the binary accepts (`-vnc help`), or null when it
+ * cannot be asked. Runs in well under a second and never opens a window.
+ */
+const vncOptionCache = new Map<string, string[] | null>()
+
+/** Cached form of probeVncOptions(): the binary is asked once per session. */
+async function supportedVncOptions(qemuPath: string): Promise<string[] | null> {
+  if (!vncOptionCache.has(qemuPath)) vncOptionCache.set(qemuPath, await probeVncOptions(qemuPath))
+  return vncOptionCache.get(qemuPath) ?? null
+}
+
+export async function probeVncOptions(qemuPath: string): Promise<string[] | null> {
+  const out = await runForOutput(qemuPath, ['-vnc', 'help'], 4000, true)
+  if (!out) return null
+  const lines = out.split('\n')
+  const names = lines
+    .map((l) => l.trim())
+    .map((l) => /^([a-z0-9-]+)=/.exec(l)?.[1] ?? null)
+    .filter((n): n is string => n !== null)
+  return names.length > 0 ? names : null
+}
 /**
  * Picks a free loopback port in the conventional VNC range (5901..N) and
  * returns the actual TCP port. QEMU's `-display vnc=host:display` only accepts
@@ -918,17 +962,19 @@ export class QemuManager extends EventEmitter {
     // user chose; override it here so 'vnc' never opens a host window. QEMU
     // binds 5900+display, so pass the display number, not the raw port.
     //
-    // 'lossless' keeps the console free of lossy artefacts and, more importantly,
-    // keeps the dirty rectangles usable ('non-adaptive' asks for the guest's
-    // damage map instead of a heuristic diff), which is where most of the speed
-    // comes from: a text-mode repaint then travels as a few thin regions instead
-    // of a mostly-unchanged full frame. Compression stays raw, because that is
-    // the only encoding the Viewer decodes.
+    // 'lossless' (never send lossy encodings) and 'non-adaptive' (send the
+    // guest's damage map, not a heuristic diff) are the two VNC options that
+    // keep dirty rectangles small, which is where most of the speed comes from:
+    // a text-mode repaint then travels as a few thin regions instead of a
+    // mostly-unchanged full frame. Whatever is passed has to be accepted by the
+    // running binary - QEMU 11 dropped 'lossless' and rejects the whole
+    // -display value, which used to abort every start.
+    const VNC_OPTS = ['non-adaptive=on']
     let vncPort: number | null = null
     if (vm.display === 'vnc') {
       try {
         vncPort = await freeVncPort()
-        args.push('-display', `vnc=127.0.0.1:${vncPort - 5900},lossless=on,non-adaptive=on`)
+        args.push('-display', vncDisplayArg(vncPort, VNC_OPTS, await supportedVncOptions(qemuPath)))
       } catch {
         vncPort = null
       }
