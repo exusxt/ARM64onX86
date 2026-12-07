@@ -4,6 +4,7 @@ import type { SetupPhase } from '../../../shared/types'
 import { useApp } from '../state'
 import { Card, Pill, Stat } from '../components/Ui'
 import { StartVmButton } from '../components/StartVmButton'
+import { InstallGuide } from '../components/InstallGuide'
 
 /** The steps of the one-click flow, in the order the main process runs them. */
 const SETUP_STEPS: Array<{ phase: SetupPhase; label: string }> = [
@@ -249,6 +250,22 @@ export default function Dashboard(): ReactElement {
           </ul>
         </Card>
       </div>
+
+      <InstallGuide
+        config={config}
+        host={host}
+        vms={vms}
+        setup={setup}
+        busy={setupBusy}
+        onRun={() => void runSetup()}
+        onOpenViewer={(vm) => {
+          setScreen('viewer')
+          void window.api.vncOpen(vm.id)
+        }}
+        onOpenDownloads={() => setScreen('downloads')}
+        onOpenConsole={() => setScreen('console')}
+        onRefresh={() => void refreshHost()}
+      />
     </div>
   )
 }
