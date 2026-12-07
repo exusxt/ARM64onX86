@@ -124,6 +124,13 @@ async function probeVersion(exe: string): Promise<string | null> {
   return null
 }
 
+/** True when the binary actually starts and prints its version. A complete
+ *  install can be accepted from its firmware alone, so this is checked before a
+ *  VM is handed to a binary that never answered at detection time. */
+export async function qemuRuns(qemuPath: string): Promise<boolean> {
+  return (await runForOutput(qemuPath, ['--version'], 15_000)) !== null
+}
+
 /** Finds the ARM64 UEFI firmware for a QEMU binary, looking in the binary's
  *  folder, its share/pc-bios folders and every standard QEMU install. */
 function findFirmware(qemuPath: string): string | null {
@@ -483,6 +490,23 @@ export async function inspectBootArch(isoPath: string): Promise<'arm64' | 'x64' 
   }
 }
 
+/** Explains the Windows NTSTATUS codes a QEMU child reports when it dies
+ *  before printing anything, which otherwise looks like a silent failure. */
+function startupExitCause(raw: number): string | null {
+  switch (raw >>> 0) {
+    case 0xc0000135:
+      return 'Windows could not find QEMU\'s DLLs, so it never started. Reinstall QEMU from the Downloads screen, or check that antivirus did not remove files from its folder.'
+    case 0xc0000142:
+      return 'QEMU could not initialise its DLLs. Reinstall QEMU from the Downloads screen.'
+    case 0xc000001d:
+      return 'This PC\'s CPU lacks an instruction QEMU needs, which is typical inside a virtual machine that does not pass the host CPU through.'
+    case 0xc0000005:
+      return 'QEMU crashed with an access violation before it could report anything.'
+    default:
+      return null
+  }
+}
+
 interface VmProcess {
   proc: ChildProcessWithoutNullStreams
   vm: VmConfig
@@ -764,12 +788,15 @@ export class QemuManager extends EventEmitter {
       const elapsedMs = Date.now() - Date.parse(startedAt)
       if (!wasStopped && elapsedMs < 8000) {
         const tail = entry.stderrTail.trim()
-        const why = tail ? `:\n${tail.slice(-1200)}` : ' (QEMU produced no output before exiting)'
+        const raw = code ?? 0
+        const hex = `0x${(raw >>> 0).toString(16).toUpperCase()}`
+        const cause = startupExitCause(raw)
+        const why = tail ? `:\n${tail.slice(-1200)}` : ' QEMU produced no output before exiting.'
         this.emit('runtime', {
           type: 'error',
           vmId: vm.id,
           level: 'error',
-          message: `QEMU stopped during startup (code ${code ?? 0})${why}`,
+          message: `QEMU stopped during startup (code ${raw}, ${hex}).${cause ? ` ${cause}` : ''}${why}`,
           timestamp
         } satisfies VmRuntimeEvent)
       } else {

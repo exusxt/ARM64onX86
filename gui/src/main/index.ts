@@ -7,7 +7,7 @@ import { copyFile, readFile, mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { AppConfig, ComponentCheck, DownloadEvent, DownloadJobId, HostInfo, LogEntry, OpResult, RunningVm, SetupEvent, StartResult, UpdateStatus, VmConfig, VmRuntimeEvent, VncInput } from '../shared/types'
 import { Store, defaultVm, ensureCredentials } from './vms'
-import { QemuManager, accelArg, createDisk, createVhdx, detectQemu, effectiveFirmware, gatherHostInfo, inspectBootArch, setDetectionLog, whpxAvailable } from './qemu'
+import { QemuManager, accelArg, createDisk, createVhdx, detectQemu, effectiveFirmware, gatherHostInfo, inspectBootArch, qemuRuns, setDetectionLog, whpxAvailable } from './qemu'
 import { DownloadManager, qemuBuildFromName, type ResolveResult } from './downloads'
 import { checkForUpdates, currentUpdateStatus, initUpdater, installUpdate } from './updater'
 import { buildUnattendedPackage } from './unattend'
@@ -346,6 +346,14 @@ async function startVmById(id: string): Promise<StartResult> {
   if (vm.accel === 'whpx' && !(await whpxAvailable(det.qemuPath))) {
     return fail(
       'This QEMU build has no WHPX support, so hardware acceleration cannot be used. Edit the VM and set Acceleration to Auto (TCG), or install a QEMU build with WHPX.'
+    )
+  }
+  // Detection can accept an install from its firmware alone when --version does
+  // not answer. Such a binary cannot run a VM either, so say so here instead of
+  // launching it and reporting "no output from QEMU".
+  if (!det.qemuVersion && !(await qemuRuns(det.qemuPath))) {
+    return fail(
+      `QEMU is installed at ${det.qemuPath} but does not start on this PC (it exits without printing its version). Reinstall QEMU from the Downloads screen, or check that antivirus is not blocking it.`
     )
   }
   if (!vm.diskCreated || !existsSync(vm.diskPath)) {
