@@ -4,6 +4,7 @@ import type { OsPreset, VmConfig } from '../../../shared/types'
 import {
   DISK_INTERFACE_LABELS,
   DISPLAY_LABELS,
+  GPU_LABELS,
   NET_LABELS,
   OS_PRESET_LABELS
 } from '../../../shared/types'
@@ -47,6 +48,7 @@ export default function VmForm({ vm, onClose }: Props): ReactElement {
   const [vhdxInterface, setVhdxInterface] = useState(vm?.vhdxInterface ?? 'virtio')
   const [firmwarePath, setFirmwarePath] = useState<string | null>(vm?.firmwarePath ?? null)
   const [display, setDisplay] = useState(vm?.display ?? 'vnc')
+  const [gpu, setGpu] = useState(vm?.gpu ?? 'ramfb')
   const [network, setNetwork] = useState(vm?.network ?? 'user')
   const [accel] = useState(vm?.accel ?? 'auto')
   const [diskInterface, setDiskInterface] = useState(vm?.diskInterface ?? 'usb')
@@ -99,6 +101,7 @@ export default function VmForm({ vm, onClose }: Props): ReactElement {
           vhdxInterface,
           firmwarePath,
           display,
+          gpu,
           network,
           accel,
           diskInterface,
@@ -123,6 +126,7 @@ export default function VmForm({ vm, onClose }: Props): ReactElement {
           vhdxInterface,
           firmwarePath,
           display,
+          gpu,
           network,
           accel,
           diskInterface,
@@ -318,6 +322,22 @@ export default function VmForm({ vm, onClose }: Props): ReactElement {
           <p className="text-sm" style={{ color: 'var(--a64-muted)' }}>
             TCG (multi-threaded emulation). Hardware virtualisation cannot host an ARM64 guest on an x86 PC, so this VM
             is always emulated.
+          </p>
+        </div>
+
+        <div>
+          <label className="field-label">Display adapter</label>
+          <select className="field-input" value={gpu} onChange={(e) => setGpu(e.target.value as typeof gpu)}>
+            {Object.entries(GPU_LABELS).map(([k, v]) => (
+              <option key={k} value={k}>
+                {v}
+              </option>
+            ))}
+          </select>
+          <p className="mt-1 text-xs" style={{ color: 'var(--a64-muted)' }}>
+            {gpu === 'virtio-gpu'
+              ? 'Full resolution once Windows has run the guest tools (virtual GPU driver). Until then the console can stay black - keep a VM on ramfb while Windows installs.'
+              : 'Driverless 1024x768 framebuffer: the console is never black, but text is not at native resolution.'}
           </p>
         </div>
 

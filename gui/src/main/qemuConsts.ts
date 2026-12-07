@@ -4,6 +4,10 @@
  *  guest cannot borrow the x86_64 hypervisor, so it has to be emulated. */
 export const ACCEL_ARG = 'tcg,thread=multi'
 
+/** Resolution the virtio-gpu EDID announces, so the guest picks a sharp mode. */
+export const GPU_XRES = 1920
+export const GPU_YRES = 1080
+
 /** Name of the QEMU system emulator the app drives. */
 export const QEMU_BINARY = 'qemu-system-aarch64.exe'
 

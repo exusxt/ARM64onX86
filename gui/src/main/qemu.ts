@@ -10,7 +10,7 @@ import { basename, dirname, join } from 'node:path'
 import { cpus, totalmem } from 'node:os'
 import net from 'node:net'
 import type { AppConfig, HostInfo, RunningVm, StartResult, VmConfig, VmRuntimeEvent } from '../shared/types'
-import { ACCEL_ARG, EDK2_FIRMWARE, QEMU_BINARY, QEMU_IMG } from './qemuConsts'
+import { ACCEL_ARG, EDK2_FIRMWARE, GPU_XRES, GPU_YRES, QEMU_BINARY, QEMU_IMG } from './qemuConsts'
 
 export interface QemuDetection {
   qemuPath: string | null
@@ -312,11 +312,22 @@ export function buildQemuArgs(
   }
 
   if (vm.display !== 'none') {
-    // ramfb (a simple framebuffer backed by guest RAM) is the display the
-    // documented Windows-on-ARM64 QEMU recipe relies on — virtio-gpu-pci
-    // needs the guest to install the virtio-win GPU driver, which isn't
-    // available during OS installation. QEMU draws the framebuffer directly.
-    args.push('-device', 'ramfb')
+    // Exactly one display adapter, because the embedded console always shows
+    // display 0 - a second, driverless adapter could be the black one.
+    //
+    // ramfb (a simple framebuffer in guest RAM) is the adapter the documented
+    // Windows-on-ARM64 QEMU recipe relies on: Windows Setup draws on it with
+    // no driver at all, at whatever mode the UEFI firmware picked (1024x768).
+    if (vm.gpu === 'virtio-gpu') {
+      // virtio-gpu-pci with an EDID is the sharp option: it announces a
+      // 1920x1080 panel, so once the virtio GPU driver from virtio-win is
+      // installed Windows switches to that mode and QEMU can hand the console
+      // a full 32bpp surface. Until the driver is there the guest paints
+      // nothing on it, so Setup itself stays on ramfb (the default).
+      args.push('-device', `virtio-gpu-pci,xres=${GPU_XRES},yres=${GPU_YRES},edid=on`)
+    } else {
+      args.push('-device', 'ramfb')
+    }
     // For the embedded 'vnc' mode the -display value is appended later by
     // QemuManager.start (it allocates the VNC port), so skip it here.
     if (vm.display !== 'vnc') {

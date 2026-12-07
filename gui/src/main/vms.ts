@@ -129,6 +129,7 @@ export function defaultVm(config: AppConfig, name: string, os: OsPreset): VmConf
     vhdxInterface: 'virtio',
     firmwarePath: null,
     display: 'vnc',
+    gpu: 'ramfb',
     network: 'user',
     accel: 'auto',
     diskInterface: 'usb',

@@ -17,6 +17,18 @@ export const OS_PRESET_LABELS: Record<OsPreset, string> = {
  * a VNC server on 127.0.0.1 that the app's built-in VM Viewer renders. */
 export type DisplayMode = 'gtk' | 'sdl' | 'none' | 'vnc'
 
+/** Display adapter QEMU emulates for the guest.
+ *  'ramfb' is driverless: Setup and the first boot draw on it in whatever mode
+ *  the UEFI firmware picked (1024x768). 'virtio-gpu' announces a 1920x1080 EDID
+ *  and gives a full-resolution, 32bpp surface - but only once Windows has the
+ *  virtio GPU driver, so it is meant for installed VMs. */
+export type GpuMode = 'ramfb' | 'virtio-gpu'
+
+export const GPU_LABELS: Record<GpuMode, string> = {
+  ramfb: 'ramfb (1024x768, works without drivers)',
+  'virtio-gpu': 'virtio-gpu (1920x1080 EDID, needs the virtio GPU driver)'
+}
+
 export const DISPLAY_LABELS: Record<DisplayMode, string> = {
   gtk: 'GTK (recommended)',
   sdl: 'SDL',
@@ -68,6 +80,8 @@ export interface VmConfig {
   vhdxInterface: DiskInterface
   firmwarePath: string | null
   display: DisplayMode
+  /** Display adapter; optional so VM files written before it still load. */
+  gpu?: GpuMode
   network: NetMode
   accel: AccelMode
   diskInterface: DiskInterface
