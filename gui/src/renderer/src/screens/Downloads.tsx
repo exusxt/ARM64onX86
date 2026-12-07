@@ -376,7 +376,7 @@ export default function Downloads(): ReactElement {
         <div className="flex items-center gap-3 rounded-lg border px-4 py-3 text-sm" style={{ borderColor: 'var(--a64-border)', background: 'var(--a64-panel)' }}>
           <Pill kind="good">QEMU installed</Pill>
           <span style={{ color: 'var(--a64-muted)' }}>
-            {host.qemuVersion} detected at <code className="font-mono text-xs">{host.qemuPath}</code>
+            {host.qemuVersion ?? 'QEMU'} detected at <code className="font-mono text-xs">{host.qemuPath}</code>
           </span>
         </div>
       )}

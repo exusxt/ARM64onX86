@@ -54,7 +54,9 @@ export default function Sidebar(): ReactElement {
             <Cpu size={17} style={{ color: host?.qemuInstalled ? 'var(--a64-good)' : 'var(--a64-bad)' }} />
           </div>
           <div className="min-w-0">
-            <div className="truncate text-xs font-semibold">{host?.qemuVersion ?? 'QEMU not installed'}</div>
+            <div className="truncate text-xs font-semibold">
+              {host?.qemuInstalled ? (host.qemuVersion ?? 'QEMU detected') : 'QEMU not installed'}
+            </div>
             <div
               className="truncate text-[11px]"
               style={{ color: host?.qemuInstalled ? 'var(--a64-good)' : 'var(--a64-bad)' }}

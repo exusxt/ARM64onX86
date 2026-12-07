@@ -97,7 +97,7 @@ export default function SettingsScreen(): ReactElement {
             <span style={{ color: 'var(--a64-muted)' }}>Detection result</span>
             {host.qemuInstalled ? (
               <div className="flex items-center gap-2">
-                <Pill kind="good">{host.qemuVersion}</Pill>
+                <Pill kind="good">{host.qemuVersion ?? 'detected'}</Pill>
                 <span className="hidden max-w-[320px] truncate font-mono text-xs sm:inline">{host.qemuPath}</span>
               </div>
             ) : (
