@@ -80,6 +80,12 @@ export function AppProvider({ children }: { children: ReactNode }): ReactElement
   useEffect(() => {
     void refresh()
     void window.api.setupStatus().then(setSetup)
+    // The main process sends this after QEMU is installed or updated, so the
+    // Dashboard stops reporting "not installed"/"firmware missing" without a
+    // manual re-detect or an app restart.
+    const offHost = window.api.onHostChanged(() => {
+      void refreshHost()
+    })
     const offQemu = window.api.onQemuEvent((ev) => {
       void refreshRunning()
       if (ev.type === 'error' && ev.message) toast(ev.message, 'error')
@@ -114,10 +120,11 @@ export function AppProvider({ children }: { children: ReactNode }): ReactElement
       }
     })
     return () => {
+      offHost()
       offQemu()
       offSetup()
     }
-  }, [refresh, refreshVms, refreshRunning, toast])
+  }, [refresh, refreshHost, refreshVms, refreshRunning, toast])
 
   const value = useMemo<AppState>(
     () => ({

@@ -103,6 +103,12 @@ const api = {
     ipcRenderer.on('win:fullScreen', listener)
     return () => ipcRenderer.removeListener('win:fullScreen', listener)
   },
+  /** QEMU was installed/updated: the host detection result changed. */
+  onHostChanged: (cb: () => void): (() => void) => {
+    const listener = (): void => cb()
+    ipcRenderer.on('host:changed', listener)
+    return () => ipcRenderer.removeListener('host:changed', listener)
+  },
   onQemuEvent: (cb: (ev: VmRuntimeEvent) => void): (() => void) => {
     const listener = (_e: IpcRendererEvent, ev: VmRuntimeEvent): void => cb(ev)
     ipcRenderer.on('qemu:event', listener)

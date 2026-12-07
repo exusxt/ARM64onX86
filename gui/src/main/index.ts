@@ -176,17 +176,16 @@ async function runAutomaticSetup(): Promise<StartResult> {
       toolsCheck = checks.find((c) => c.id === 'guest-tools') ?? null
       const qemuCheck = checks.find((c) => c.id === 'qemu')
       if (qemuCheck?.state === 'outdated') {
+        // Never replace a working QEMU in the middle of setup: the upgrade is
+        // a separate ~200 MB download that needs a UAC approval, and aborting
+        // setup when it fails used to block an install that could already run.
+        // The Downloads screen offers that update explicitly instead.
         emitSetup({
-          phase: 'qemu',
-          message: `A newer official QEMU build (${qemuCheck.latestVersion ?? 'new build'}) was found — updating it…`,
+          phase: 'checking',
+          message: `QEMU ${det.qemuVersion ?? 'is installed'} works. A newer official build (${qemuCheck.latestVersion ?? 'new build'}) is available from Downloads; continuing with the installed one.`,
           progress: null,
           vmId: null
         })
-        const res = await runDownloadJob('qemu', { forceInstall: true })
-        if (!res.ok) return setupFailed(`QEMU could not be updated: ${res.message}`)
-        cfg = store.loadConfig()
-        det = await detectQemu(cfg.qemuPath)
-        mainWindow?.webContents.send('host:changed')
       }
     }
     if (!det.qemuPath) {
@@ -513,7 +512,12 @@ function registerIpc(): void {
   })
   ipcMain.handle('downloads:start', async (_e, id: DownloadJobId, forceInstall?: boolean): Promise<StartResult> => {
     const res = await downloads!.start(id, { forceInstall: forceInstall === true })
-    if (id === 'qemu' && res.ok) recordQemuBuild()
+    if (id === 'qemu') {
+      if (res.ok) recordQemuBuild()
+      // Installed or updated QEMU: the Dashboard's QEMU and firmware status
+      // must not keep showing what was true before the install.
+      mainWindow?.webContents.send('host:changed')
+    }
     return res
   })
   ipcMain.handle('downloads:cancel', (_e, id: DownloadJobId): void => downloads!.cancel(id))

@@ -5,7 +5,7 @@
  */
 import { EventEmitter } from 'node:events'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { existsSync, mkdirSync, copyFileSync, statSync, openSync, readSync, closeSync } from 'node:fs'
+import { existsSync, mkdirSync, copyFileSync, statSync, openSync, readSync, closeSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { cpus, totalmem } from 'node:os'
 import net from 'node:net'
@@ -19,47 +19,74 @@ export interface QemuDetection {
   firmwarePath: string | null
 }
 
+/** True when a path is an existing, non-empty file. */
+function isNonEmptyFile(path: string): boolean {
+  try {
+    return statSync(path).size > 0
+  } catch {
+    return false
+  }
+}
+
 /** Common places the official QEMU for Windows installer puts its binaries. */
 function candidateQemuDirs(): string[] {
   const env = process.env as Record<string, string | undefined>
+  const programFiles = env['ProgramFiles'] ?? 'C:\\Program Files'
+  const programW6432 = env['ProgramW6432'] ?? programFiles
+  const programFilesX86 = env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)'
   const localAppData = env['LOCALAPPDATA'] ?? ''
   const userProfile = env['USERPROFILE'] ?? ''
   const list = [
-    'C:\\Program Files\\qemu',
-    'C:\\Program Files (x86)\\qemu',
+    join(programFiles, 'qemu'),
+    join(programW6432, 'qemu'),
+    join(programFilesX86, 'qemu'),
     'C:\\qemu',
     join(localAppData, 'qemu'),
+    join(localAppData, 'Programs', 'qemu'),
     join(userProfile, 'qemu')
   ]
   return list
 }
 
-/** Paths to probe, in priority order, for qemu-system-aarch64.exe. */
+/** Paths to probe, in priority order, for qemu-system-aarch64.exe.
+ *  Standard install folders come before PATH: a QEMU copy on PATH (MSYS2, an
+ *  old winget package) often has no ARM64 firmware next to it, and it must not
+ *  hide the complete install that can actually boot Windows. */
 export function qemuSearchPaths(custom: string | null): string[] {
   const out: string[] = []
   if (custom && custom.trim()) out.push(custom.trim())
-  const env = process.env as Record<string, string | undefined>
-  for (const dir of (env['PATH'] ?? '').split(';')) {
+  for (const dir of candidateQemuDirs()) out.push(dir)
+  for (const dir of (process.env['PATH'] ?? '').split(';')) {
     if (dir.trim()) out.push(dir.trim())
   }
-  for (const dir of candidateQemuDirs()) {
-    out.push(dir)
-    out.push(dir)
-  }
-  // De-duplicate while keeping order.
-  return [...new Set(out)]
+  // De-duplicate (Windows paths are case-insensitive) while keeping order.
+  const seen = new Set<string>()
+  return out.filter((p) => {
+    const key = p.toLowerCase()
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
 }
 
 /** Resolves the full path to a tool inside a QEMU install directory. */
 function toolPath(dir: string, tool: string): string | null {
-  const candidate = existsSync(join(dir, tool)) ? join(dir, tool) : null
-  if (candidate) return candidate
+  const candidate = join(dir, tool)
+  if (isNonEmptyFile(candidate)) return candidate
   // Try the bare file name for anything already reachable via PATH entries.
-  return existsSync(dir) && basename(dir).toLowerCase() === tool.toLowerCase() ? dir : null
+  return isNonEmptyFile(dir) && basename(dir).toLowerCase() === tool.toLowerCase() ? dir : null
+}
+
+/** Resolves a search entry to the QEMU binary it points at, if any. */
+function candidateBinary(entry: string): string | null {
+  if (entry.toLowerCase().endsWith('.exe')) {
+    return basename(entry).toLowerCase() === QEMU_BINARY.toLowerCase() && isNonEmptyFile(entry) ? entry : null
+  }
+  return toolPath(entry, QEMU_BINARY)
 }
 
 /** Runs a command and returns its stdout. Returns null on any failure. */
-async function runForOutput(exe: string, args: string[]): Promise<string | null> {
+async function runForOutput(exe: string, args: string[], timeoutMs = 4000): Promise<string | null> {
   return new Promise((resolve) => {
     try {
       const child = spawn(exe, args, { windowsHide: true })
@@ -78,42 +105,73 @@ async function runForOutput(exe: string, args: string[]): Promise<string | null>
       })
       child.on('error', () => finish(1))
       child.on('close', (code) => finish(code))
-      setTimeout(() => finish(1), 4000)
+      setTimeout(() => finish(1), timeoutMs)
     } catch {
       resolve(null)
     }
   })
 }
 
+/** Asks a QEMU binary for its version. The first launch of a freshly written
+ *  executable can be slow while the antivirus scans it, so a timeout is
+ *  retried once instead of being reported as "QEMU is not installed". */
+async function probeVersion(exe: string): Promise<string | null> {
+  for (const timeoutMs of [6000, 15000]) {
+    const out = await runForOutput(exe, ['--version'], timeoutMs)
+    const line = (out ?? '').split('\n')[0].trim()
+    if (line) return line
+  }
+  return null
+}
+
+/** Finds the ARM64 UEFI firmware for a QEMU binary, looking in the binary's
+ *  folder, its share/pc-bios folders and every standard QEMU install. */
+function findFirmware(qemuPath: string): string | null {
+  const dir = dirname(qemuPath)
+  const roots = [dir, join(dir, '..'), ...candidateQemuDirs()]
+  const relatives = [
+    EDK2_FIRMWARE,
+    join('share', EDK2_FIRMWARE),
+    join('share', 'qemu', EDK2_FIRMWARE),
+    join('pc-bios', EDK2_FIRMWARE)
+  ]
+  for (const root of roots) {
+    for (const rel of relatives) {
+      const fw = join(root, rel)
+      if (isNonEmptyFile(fw)) return fw
+    }
+  }
+  return null
+}
+
 /** Detects the QEMU binary, qemu-img and the aarch64 UEFI firmware. */
 export async function detectQemu(customPath: string | null): Promise<QemuDetection> {
-  for (const dir of qemuSearchPaths(customPath)) {
-    let qemuPath: string | null = null
-    if (dir.toLowerCase().endsWith('.exe') && basename(dir).toLowerCase() === QEMU_BINARY.toLowerCase()) {
-      qemuPath = dir
-    } else {
-      qemuPath = toolPath(dir, QEMU_BINARY)
-    }
-    if (!qemuPath || !existsSync(qemuPath)) continue
+  const seen = new Set<string>()
+  // A working binary without firmware is kept only as a last resort, so a
+  // complete install further down the list can still win.
+  let fallback: QemuDetection | null = null
+  for (const entry of qemuSearchPaths(customPath)) {
+    const qemuPath = candidateBinary(entry)
+    if (!qemuPath) continue
+    const key = qemuPath.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
 
     // A file that exists but cannot run is a partial or broken install —
     // never report that as "QEMU installed".
-    const version = await runForOutput(qemuPath, ['--version'])
-    const versionLine = (version ?? '').split('\n')[0].trim()
+    const versionLine = await probeVersion(qemuPath)
     if (!versionLine) continue
 
-    const qemuImgPath = toolPath(dirname(qemuPath), QEMU_IMG)
-    let firmwarePath: string | null = null
-    for (const share of [join(dirname(qemuPath), 'share'), join(dirname(qemuPath), '..', 'share')]) {
-      const fw = join(share, EDK2_FIRMWARE)
-      if (existsSync(fw)) {
-        firmwarePath = fw
-        break
-      }
+    const detection: QemuDetection = {
+      qemuPath,
+      qemuImgPath: toolPath(dirname(qemuPath), QEMU_IMG),
+      qemuVersion: versionLine,
+      firmwarePath: findFirmware(qemuPath)
     }
-    return { qemuPath, qemuImgPath, qemuVersion: versionLine, firmwarePath }
+    if (detection.firmwarePath) return detection
+    if (!fallback) fallback = detection
   }
-  return { qemuPath: null, qemuImgPath: null, qemuVersion: null, firmwarePath: null }
+  return fallback ?? { qemuPath: null, qemuImgPath: null, qemuVersion: null, firmwarePath: null }
 }
 
 /** Detects whether Windows Hypervisor Platform is enabled via its DLLs. */
@@ -263,12 +321,37 @@ export function buildQemuArgs(
   return args
 }
 
-/** Builds the path to a VM's UEFI variable-store file and ensures it exists. */
+/** The varstore image QEMU ships for the ARM firmwares. */
+function findVarsTemplate(firmwarePath: string): string | null {
+  const dir = dirname(firmwarePath)
+  for (const name of ['edk2-arm-vars.fd', 'edk2-aarch64-vars.fd']) {
+    const p = join(dir, name)
+    if (isNonEmptyFile(p)) return p
+  }
+  return null
+}
+
+/** Creates a VM's writable pflash image. It must be a variable store, not a
+ *  copy of the firmware code: the second pflash drive is where EDK2 keeps
+ *  NVRAM (boot entries, boot order), and handing it firmware code corrupts it. */
 export function ensureVarsFile(firmwarePath: string, varsPath: string): void {
   if (existsSync(varsPath)) return
   const dir = dirname(varsPath)
   mkdirSync(dir, { recursive: true })
-  copyFileSync(firmwarePath, varsPath)
+  const template = findVarsTemplate(firmwarePath)
+  if (template) {
+    copyFileSync(template, varsPath)
+    return
+  }
+  // No varstore template in this install: a zero-filled store of the same size
+  // is what EDK2 formats into a fresh variable store on first boot.
+  let size = 64 * 1024 * 1024
+  try {
+    size = statSync(firmwarePath).size || size
+  } catch {
+    // keep the default pflash size
+  }
+  writeFileSync(varsPath, Buffer.alloc(size))
 }
 
 /** Creates a qcow2 disk with qemu-img if the tool is available. */

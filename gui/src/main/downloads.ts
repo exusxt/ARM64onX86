@@ -470,8 +470,14 @@ export class DownloadManager extends EventEmitter {
       const latestBuild = qemuBuildFromName(latest.fileName)
       const localInstaller = this.scanExisting('qemu')
       const installerBuild = localInstaller ? qemuBuildFromName(basename(localInstaller)) : null
+      // Newest of the recorded build, the downloaded installer and the
+      // installed binary: a stale recorded build must not make a manually
+      // updated QEMU look months out of date.
       const installedBuild =
-        facts.build ?? installerBuild ?? (facts.path ? fileBuildDate(facts.path) : null)
+        [facts.build, installerBuild, facts.path ? fileBuildDate(facts.path) : null]
+          .filter((b): b is string => typeof b === 'string' && /^\d{8}$/.test(b))
+          .sort()
+          .pop() ?? null
       const latestVersion = latestBuild ? `build ${latestBuild}` : latest.fileName
       if (!facts.installed) {
         return {
@@ -1091,7 +1097,17 @@ export function installQemuSilent(exePath: string): Promise<OpResult> {
       return
     }
     child.on('error', (e) => {
-      if (process.platform === 'win32' && /elevation|740|EACCES/i.test(e.message)) {
+      // Windows reports a UAC-requiring installer as EACCES, or as "spawn
+      // UNKNOWN" (ERROR_ELEVATION_REQUIRED = 740) from Node, so any of those
+      // must retry through an elevated launch instead of failing.
+      const code = (e as NodeJS.ErrnoException).code
+      const needsElevation =
+        process.platform === 'win32' &&
+        (code === 'EACCES' ||
+          code === 'EPERM' ||
+          code === 'UNKNOWN' ||
+          /elevation|\b740\b|eacces|access is denied|spawn unknown/i.test(e.message))
+      if (needsElevation) {
         void installQemuElevated(exePath).then(settle)
         return
       }
@@ -1107,7 +1123,14 @@ function installQemuElevated(exePath: string): Promise<OpResult> {
     const escaped = exePath.replace(/'/g, "''")
     const child = spawn(
       'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-Command', `Start-Process -FilePath '${escaped}' -ArgumentList '/S' -Wait`],
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        // -PassThru + $p.ExitCode: a declined UAC prompt or a failed install
+        // must not be reported as a successful launch.
+        `$p = Start-Process -FilePath '${escaped}' -ArgumentList '/S' -Wait -PassThru -ErrorAction Stop; exit $p.ExitCode`
+      ],
       { windowsHide: true, stdio: 'ignore' }
     )
     child.on('error', (e) =>
