@@ -3,7 +3,7 @@
 // method is a thin ipcRenderer.invoke/send wrapper over the main-process IPC.
 
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
-import type { AppConfig, ComponentCheck, DownloadEvent, DownloadJobId, HostInfo, LogEntry, OpResult, RunningVm, SetupEvent, StartResult, UpdateStatus, VmConfig, VmRuntimeEvent, VncFrame, VncInput, VncStatus, WhpxResult } from '../shared/types'
+import type { AppConfig, ComponentCheck, DownloadEvent, DownloadJobId, HostInfo, LogEntry, OpResult, RunningVm, SetupEvent, StartResult, UpdateStatus, VmConfig, VmRuntimeEvent, VncFrame, VncInput, VncStatus } from '../shared/types'
 
 const api = {
   // App + config.
@@ -13,12 +13,6 @@ const api = {
 
   // QEMU / host detection.
   detectQemu: (): Promise<HostInfo> => ipcRenderer.invoke('qemu:detect'),
-
-  // Windows hypervisor platform (optional Windows feature).
-  /** Installs a WHPX-enabled QEMU (fresh download or a file the user picks). */
-  whpxQemuBuild: (source: 'download' | 'file'): Promise<WhpxResult> => ipcRenderer.invoke('whpx:qemuBuild', source),
-  whpxInstall: (): Promise<WhpxResult> => ipcRenderer.invoke('whpx:install'),
-  whpxUninstall: (): Promise<WhpxResult> => ipcRenderer.invoke('whpx:uninstall'),
 
   // VM library.
   listVms: (): Promise<VmConfig[]> => ipcRenderer.invoke('vms:list'),
@@ -30,7 +24,7 @@ const api = {
   setVmInstalled: (id: string, installed: boolean): Promise<OpResult> => ipcRenderer.invoke('vms:setInstalled', id, installed),
 
   // Automatic one-click setup (QEMU + ISO + VM + unattended install).
-  runSetup: (options?: { whpxEnabled?: boolean }): Promise<StartResult> => ipcRenderer.invoke('setup:run', options),
+  runSetup: (): Promise<StartResult> => ipcRenderer.invoke('setup:run'),
   setupStatus: (): Promise<SetupEvent> => ipcRenderer.invoke('setup:status'),
 
   // VM lifecycle.
@@ -151,3 +145,4 @@ const api = {
 export type Api = typeof api
 
 contextBridge.exposeInMainWorld('api', api)
+

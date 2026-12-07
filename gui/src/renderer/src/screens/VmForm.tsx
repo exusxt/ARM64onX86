@@ -2,7 +2,6 @@ import { useEffect, useState, type ReactElement } from 'react'
 import { FolderOpen, Copy } from 'lucide-react'
 import type { OsPreset, VmConfig } from '../../../shared/types'
 import {
-  ACCEL_LABELS,
   DISK_INTERFACE_LABELS,
   DISPLAY_LABELS,
   NET_LABELS,
@@ -10,7 +9,6 @@ import {
 } from '../../../shared/types'
 import { Modal } from '../components/Ui'
 import { useApp } from '../state'
-import { accelLabel } from '../shared/accel'
 
 const DISK_SIZES = [32, 64, 100, 128, 256]
 
@@ -50,7 +48,7 @@ export default function VmForm({ vm, onClose }: Props): ReactElement {
   const [firmwarePath, setFirmwarePath] = useState<string | null>(vm?.firmwarePath ?? null)
   const [display, setDisplay] = useState(vm?.display ?? 'vnc')
   const [network, setNetwork] = useState(vm?.network ?? 'user')
-  const [accel, setAccel] = useState(vm?.accel ?? 'auto')
+  const [accel] = useState(vm?.accel ?? 'auto')
   const [diskInterface, setDiskInterface] = useState(vm?.diskInterface ?? 'usb')
   const [unattended, setUnattended] = useState<boolean>(vm?.unattended ?? (os === 'windows11-arm64'))
   // Which image of sources\install.wim Setup applies. 6 is Windows 11 Pro on
@@ -317,18 +315,12 @@ export default function VmForm({ vm, onClose }: Props): ReactElement {
 
         <div>
           <label className="field-label">Acceleration</label>
-          <select className="field-input" value={accel} onChange={(e) => setAccel(e.target.value as typeof accel)}>
-            {Object.entries(ACCEL_LABELS).map(([k, v]) => (
-              <option key={k} value={k}>
-                {v}
-              </option>
-            ))}
-          </select>
-          <p className="mt-1 text-xs" style={{ color: 'var(--a64-muted)' }}>
-            This VM will run under {accelLabel(accel, config?.whpxEnabled ?? false)}
-            {accel === 'auto' ? ' (change the switch in Settings)' : ''}.
+          <p className="text-sm" style={{ color: 'var(--a64-muted)' }}>
+            TCG (multi-threaded emulation). Hardware virtualisation cannot host an ARM64 guest on an x86 PC, so this VM
+            is always emulated.
           </p>
         </div>
+
         <div>
           <label className="field-label">Disk interface</label>
           <select className="field-input" value={diskInterface} onChange={(e) => setDiskInterface(e.target.value as typeof diskInterface)}>

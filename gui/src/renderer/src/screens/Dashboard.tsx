@@ -1,11 +1,10 @@
-import { useEffect, useRef, useState, type ReactElement } from 'react'
+import { useEffect, useRef, type ReactElement } from 'react'
 import { Check, Circle, Cpu, Download, HardDrive, Loader2, MemoryStick, MonitorCog, Plus, ShieldCheck, Sparkles } from 'lucide-react'
 import type { SetupPhase } from '../../../shared/types'
 import { useApp } from '../state'
-import { Card, Modal, Pill, Stat } from '../components/Ui'
+import { Card, Pill, Stat } from '../components/Ui'
 import { StartVmButton } from '../components/StartVmButton'
 import { InstallGuide } from '../components/InstallGuide'
-import { WhpxStat } from '../components/WhpxStat'
 
 /** The steps of the one-click flow, in the order the main process runs them. */
 const SETUP_STEPS: Array<{ phase: SetupPhase; label: string }> = [
@@ -20,25 +19,6 @@ const SETUP_STEPS: Array<{ phase: SetupPhase; label: string }> = [
 
 export default function Dashboard(): ReactElement {
   const { host, vms, running, config, setup, setupLog, setupBusy, runSetup, refreshHost, setScreen, setCreateVmOpen } = useApp()
-  // The one-click flow starts by asking which accelerator to use, since that is
-  // the one choice that is not the same for everybody.
-  const [accelPrompt, setAccelPrompt] = useState(false)
-  const [useWhpx, setUseWhpx] = useState(false)
-  const [dontAsk, setDontAsk] = useState(false)
-  const whpxInUse = config?.whpxEnabled === true
-  function startSetup(whpxEnabled: boolean): void {
-    setAccelPrompt(false)
-    // The choice is the setup's, not the saved one: TCG must really mean TCG.
-    void runSetup({ whpxEnabled })
-  }
-  function askAcceleration(): void {
-    if (dontAsk) {
-      startSetup(whpxInUse)
-      return
-    }
-    setUseWhpx(whpxInUse)
-    setAccelPrompt(true)
-  }
   const logRef = useRef<HTMLDivElement | null>(null)
   const stepIndex = SETUP_STEPS.findIndex((s) => s.phase === setup.phase)
   // The bar tracks downloads; once they are done the later steps show as full.
@@ -59,70 +39,6 @@ export default function Dashboard(): ReactElement {
 
   return (
     <div className="mx-auto max-w-5xl space-y-6">
-      {accelPrompt && (
-        <Modal
-          title="Choose acceleration"
-          width={600}
-          onClose={() => setAccelPrompt(false)}
-          footer={
-            <>
-              <button className="btn-secondary" onClick={() => setAccelPrompt(false)}>
-                Cancel
-              </button>
-              <button className="btn-primary" onClick={() => startSetup(useWhpx)}>
-                Start setup
-              </button>
-            </>
-          }
-        >
-          <p className="text-sm" style={{ color: 'var(--a64-muted)' }}>
-            Windows 11 ARM64 is a different CPU architecture than this PC, so QEMU normally has to translate every
-            instruction (TCG). The Windows Hypervisor Platform (WHPX) can hand part of that to Windows, which is faster
-            on some machines — and slower or broken on others, especially inside another virtual machine.
-          </p>
-          <div className="mt-4 grid gap-3 sm:grid-cols-2">
-            <button
-              className="panel-deep p-4 text-left"
-              style={{ borderColor: useWhpx ? 'var(--a64-accent)' : 'var(--a64-border)' }}
-              onClick={() => setUseWhpx(false)}
-            >
-              <div className="flex items-center gap-2 text-sm font-semibold">
-                <Cpu size={15} /> TCG (recommended)
-              </div>
-              <p className="mt-1 text-xs" style={{ color: 'var(--a64-muted)' }}>
-                Pure emulation, multi-threaded. Works on every PC, including VMs. This is the default.
-              </p>
-            </button>
-            <button
-              className="panel-deep p-4 text-left"
-              style={{ borderColor: useWhpx ? 'var(--a64-accent)' : 'var(--a64-border)' }}
-              onClick={() => setUseWhpx(true)}
-            >
-              <div className="flex items-center gap-2 text-sm font-semibold">
-                <ShieldCheck size={15} /> WHPX
-              </div>
-              <p className="mt-1 text-xs" style={{ color: 'var(--a64-muted)' }}>
-                Uses the Windows Hypervisor Platform. Needs WHPX to be installed (the Dashboard can do that) and an
-                administrator restart. Faster on some bare-metal PCs, slower inside VMs.
-              </p>
-            </button>
-          </div>
-          {useWhpx && host?.whpx && !host.whpx.featureEnabled && (
-            <p className="mt-3 text-xs" style={{ color: 'var(--a64-warn)' }}>
-              WHPX does not look installed on this PC. Setup still runs, but the VM may fall back to TCG — you can
-              install WHPX from the Dashboard tile.
-            </p>
-          )}
-          <p className="mt-3 text-xs" style={{ color: 'var(--a64-muted)' }}>
-            Setup will start Windows with {useWhpx ? 'WHPX' : 'TCG'}. The choice is saved as the default for this PC and
-            can be changed later in Settings.
-          </p>
-          <label className="mt-3 flex items-center gap-2 text-xs" style={{ color: 'var(--a64-muted)' }}>
-            <input type="checkbox" checked={dontAsk} onChange={(e) => setDontAsk(e.target.checked)} />
-            Don&apos;t ask again this session (use the saved choice; change it in Settings)
-          </label>
-        </Modal>
-      )}
       <header className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold">Welcome to ARM64onX86</h1>
@@ -144,7 +60,7 @@ export default function Dashboard(): ReactElement {
         <Card
           title="Automatic setup"
           action={
-            <button className="btn-primary" disabled={setupBusy} onClick={askAcceleration}>
+            <button className="btn-primary" disabled={setupBusy} onClick={() => void runSetup()}>
               {setupBusy ? <Loader2 size={15} className="animate-spin" /> : <Sparkles size={15} />}
               {setupBusy ? 'Setting up…' : 'Install Windows 11 ARM64 for me'}
             </button>
@@ -154,6 +70,10 @@ export default function Dashboard(): ReactElement {
             One click does the whole first run: installs QEMU if it is missing, downloads the official Windows 11
             ARM64 image, creates a VM with a virtual disk, and boots the unattended install. No commands, no typing,
             no answer files to fill in.
+          </p>
+          <p className="mt-2 text-xs" style={{ color: 'var(--a64-muted)' }}>
+            Windows 11 ARM64 is emulated (TCG, multi-threaded): this PC runs x86 code, so hardware virtualisation
+            cannot host an ARM64 guest. Expect minutes, not seconds.
           </p>
           {(setupBusy || setup.phase === 'error') && (
             <div className="mt-4 space-y-3">
@@ -242,8 +162,7 @@ export default function Dashboard(): ReactElement {
           }
           sub={host?.qemuInstalled ? (host.firmwarePath ? 'UEFI firmware found' : 'firmware missing') : undefined}
         />
-        <WhpxStat host={host} onChanged={() => void refreshHost()} />
-      </div>
+        </div>
 
       <div className="grid gap-4 lg:grid-cols-2">
         <Card
@@ -333,7 +252,7 @@ export default function Dashboard(): ReactElement {
         vms={vms}
         setup={setup}
         busy={setupBusy}
-        onRun={askAcceleration}
+        onRun={() => void runSetup()}
         onOpenViewer={(vm) => {
           setScreen('viewer')
           void window.api.vncOpen(vm.id)
@@ -345,3 +264,6 @@ export default function Dashboard(): ReactElement {
     </div>
   )
 }
+
+
+

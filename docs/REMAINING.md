@@ -27,31 +27,19 @@ moved again. The list below is what is still open.
   when the guest agent proves the drivers and guest tools are installed.
 - **The window can be moved.** The frameless window had no drag region; the
   title bar now sets `-webkit-app-region: drag` and the buttons `no-drag`.
-- **WHPX can be installed and uninstalled from the Dashboard.** The tile toggles
-  the Windows optional feature *Windows hypervisor platform* through
-  `dism /online /enable-feature|/disable-feature /featurename:HypervisorPlatform
-  /all /norestart`, refuses while a VM runs, and reports the restart. It needs
-  an elevated app and the exact state can only be read elevated; unelevated it
-  is inferred from `WinHvPlatform.dll`.
-- **WHPX usage is a user choice.** Automatic setup asks TCG or WHPX before it
-  starts (skippable for the session), Settings keeps the answer as
-  `config.whpxEnabled`, and `effectiveAccel()` turns a VM's `auto` into the
-  chosen accelerator, so turning the switch off also takes VMs created earlier
-  off a nested-hypervisor path. VM rows show which accelerator they will use.
-- **WHPX is reported truthfully, and its QEMU build can be installed from the app.**
-  Every Windows ships `WinHvPlatform.dll`, so the DLLs never proved the feature
-  existed and the tile offered to *uninstall* something nobody had installed; only
-  DISM (elevated) can tell. A second, independent requirement is the QEMU binary:
-  `qemu-system-aarch64 -accel help` lists its accelerators instantly. The tile now
-  reports both, and when the binary lacks WHPX it offers `Install WHPX-enabled
-  QEMU` (the qemu.weilnetz.de installer, downloaded and run silently) or a file
-  the user picked. The official Windows installers are built with WHPX; a
-  hand-built one is checked for the `WinHvPlatform` shim it links.
-- **The WHPX switches stick.** The Settings checkbox saves the moment it is
-  clicked (it used to save an empty form before the state came back, so it never
-  stayed checked), and the setup prompt shows only the accelerator that will
-  really run - TCG means TCG. VM rows and the form resolve *Auto* through the
-  same helper as `effectiveAccel()`, so no screen guesses on its own.
+- **WHPX left the app (0.2.17), and `kernel-irqchip=off` with it.** The
+  [QEMU manual](https://www.qemu.org/docs/master/system/whpx.html) describes
+  WHPX as a backend for *the guest's own architecture*: it needs a hypervisor
+  that can host that guest. There is none for an ARM64 guest on an x86_64 PC
+  (Hyper-V would have to virtualise itself), so every VM this app creates has to
+  be emulated. The WHPX tile, the installer for a "WHPX build", the setup
+  question and the Settings switch were removed instead of promising
+  acceleration that never happens; `gui/src/main/whpx.ts` keeps the doc quotes
+  and the reasoning. The manual also says `-M kernel-irqchip=` "is not expected
+  to be manually set during normal operation", so `-accel whpx,kernel-irqchip=off`
+  is gone; QEMU is started with `-accel tcg,thread=multi` only. Automatic setup
+  no longer asks anything - it just runs - and a stored VM's `accel` field is
+  ignored (kept so old VM files still load).
 
 
 ## Still missing
@@ -63,11 +51,12 @@ moved again. The list below is what is still open.
    in place, but the last observed failure (`0x80070001 - 0x40030`) was never
    confirmed fixed against a real ISO. Boot a VM with automatic setup and watch
    the app log: it now prints the guest setup log or the Setup log excerpt.
-2. **Self-elevation for WHPX.** The Dashboard button explains that administrator
-   rights are needed but cannot raise a UAC prompt itself; running the app
-   elevated (or shipping a scheduled-task/COM shim for `dism`) would make it one
-   click. Until then an unelevated app reports the feature as *unknown* instead
-   of guessing.
+2. **The guest tools and drivers are still unverified.** The answer ISO carries
+   `virtio-win-guest-tools.exe` and the first-logon script fetches it from the
+   app's own server as well, but no install has been watched far enough to see
+   the drivers appear in Device Manager. `C:\ProgramData\ARM64onX86\setup.log`
+   inside the guest is what proves it; the app already reads it back once the
+   guest agent answers.
 3. **Disk interface.** The default stays `usb-storage`; switching to virtio-blk
    after the drivers are installed is not implemented (a wrong switch makes an
    installed VM unbootable).

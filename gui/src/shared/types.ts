@@ -32,14 +32,14 @@ export const NET_LABELS: Record<NetMode, string> = {
   none: 'Disabled'
 }
 
-/** Which accelerator QEMU should try. ARM64 guests on x86 hosts usually need
- * TCG (pure emulation); WHPX is kept as an option for experimentation. */
+/** Which accelerator a VM asks for. Only TCG is ever used: an ARM64 guest cannot
+ *  run on the x86_64 hypervisor, and the field is kept for stored VM files. */
 export type AccelMode = 'auto' | 'tcg' | 'whpx'
 
 export const ACCEL_LABELS: Record<AccelMode, string> = {
-  auto: 'Auto (follows the WHPX switch in Settings)',
+  auto: 'Auto (always TCG)',
   tcg: 'TCG (multi-threaded emulation)',
-  whpx: 'WHPX (needs the Windows feature and a WHPX QEMU build)'
+  whpx: 'WHPX (not usable for ARM64 guests)'
 }
 
 /** How the virtual disk is attached to the guest. virtio is fast but needs
@@ -92,44 +92,12 @@ export interface VmConfig {
   createdAt: string
 }
 
-/**
- * Windows hypervisor platform: the optional Windows feature QEMU needs for
- * '-accel whpx'. Enabling it needs administrator rights and a restart, and the
- * QEMU build has to support it as well - every Windows ships the API DLLs, so
- * their presence says nothing about the feature.
- */
-export interface WhpxState {
-  /** The optional feature is enabled. Only DISM knows; see `managed`. */
-  featureEnabled: boolean
-  /** True when Windows itself answered, false when the state is unknown. */
-  managed: boolean
-  /** WinHvPlatform.dll and WinHvEmulation.dll exist (they always do). */
-  dllsPresent: boolean
-  /** This app runs elevated and can therefore see and change the feature. */
-  elevated: boolean
-  /** The installed QEMU binary was built with WHPX support. */
-  qemuSupportsWhpx: boolean
-  /** An installer that carries a WHPX-enabled QEMU is downloaded already. */
-  whpxBuildDownloaded: boolean
-  /** Why the state is not authoritative, when it is not. */
-  note?: string
-}
-
-export interface WhpxResult {
-  ok: boolean
-  message: string
-  /** Windows must restart before the platform is usable. */
-  rebootRequired: boolean
-}
-
 /** Everything the app knows about the host's QEMU installation. */
 export interface HostInfo {
   qemuInstalled: boolean
   qemuPath: string | null
   qemuVersion: string | null
   firmwarePath: string | null
-  /** Detail for the WHPX controls on the Dashboard. */
-  whpx: WhpxState
   cpuName: string | null
   cpuCount: number
   totalRamMb: number
@@ -253,15 +221,6 @@ export interface AppConfig {
   /** Build date (YYYYMMDD) of the QEMU installer the app last installed, used
    *  to tell whether a newer official Windows build has been published. */
   qemuBuild: string | null
-  /** Honour the host's WHPX (Windows Hypervisor Platform) when a VM asks for
-   *  automatic acceleration. Off by default: WHPX cannot virtualise an ARM64
-   *  guest on an x86 host, so TCG stays the working choice unless asked. */
-  whpxEnabled: boolean
-  /** Path of a QEMU installer built with WHPX, once one is known or downloaded. */
-  whpxBuild: string | null
-  /** Fingerprint of the installed QEMU that last reported no WHPX support, so a
-   *  replaced binary is re-checked instead of remembered as unsupported. */
-  qemuWhpxUnsupported: string | null
 }
 
 /** A downloadable resource shown on the Downloads screen. */
@@ -343,3 +302,5 @@ export const QEMU_IMG = 'qemu-img.exe'
 
 /** Firmware file QEMU for Windows ships under its share/ directory. */
 export const EDK2_FIRMWARE = 'edk2-aarch64-code.fd'
+
+

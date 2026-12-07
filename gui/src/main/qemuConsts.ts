@@ -1,6 +1,8 @@
 /** Internal constants shared across the main process. */
 
-export const ACCEL_TCG = 'tcg,thread=multi'
+/** The accelerator QEMU is started with. WHPX is deliberately absent: an ARM64
+ *  guest cannot borrow the x86_64 hypervisor, so it has to be emulated. */
+export const ACCEL_ARG = 'tcg,thread=multi'
 
 /** Name of the QEMU system emulator the app drives. */
 export const QEMU_BINARY = 'qemu-system-aarch64.exe'
@@ -19,3 +21,4 @@ export const VM_LIBRARY_FILE = 'vms.json'
 
 /** Sub-folder of userData where per-VM UEFI var stores live. */
 export const VARS_DIR = 'vars'
+

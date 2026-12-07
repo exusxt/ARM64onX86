@@ -8,19 +8,10 @@ export default function SettingsScreen(): ReactElement {
   const { config, host, refreshHost, refresh, toast } = useApp()
   const [qemuPath, setQemuPath] = useState<string | null>(null)
   const [defaultVmDir, setDefaultVmDir] = useState('')
-  const [whpxEnabled, setWhpxEnabled] = useState(false)
   const [busy, setBusy] = useState(false)
   const [loaded, setLoaded] = useState(false)
   const [update, setUpdate] = useState<UpdateStatus | null>(null)
   const [checkingUpdate, setCheckingUpdate] = useState(false)
-
-  // The checkbox always mirrors the stored value; the effect copies it back on
-  // every refresh, so a failed save cannot leave a checked box behind.
-  useEffect(() => {
-    if (config) {
-      setWhpxEnabled(config.whpxEnabled)
-    }
-  }, [config?.whpxEnabled])
 
   useEffect(() => {
     if (config) {
@@ -44,17 +35,14 @@ export default function SettingsScreen(): ReactElement {
     }
   }
 
-  async function save(whpxOverride?: boolean): Promise<void> {
+  async function save(): Promise<void> {
     const next: AppConfig = {
       qemuPath: qemuPath?.trim() || null,
       defaultVmDir: defaultVmDir.trim() || (config?.defaultVmDir ?? ''),
       qemuAutoDetected: true,
       win11IsoPath: config?.win11IsoPath ?? null,
       downloadPaths: config?.downloadPaths ?? {},
-      qemuBuild: config?.qemuBuild ?? null,
-      whpxEnabled: whpxOverride ?? whpxEnabled,
-      whpxBuild: config?.whpxBuild ?? null,
-      qemuWhpxUnsupported: config?.qemuWhpxUnsupported ?? null
+      qemuBuild: config?.qemuBuild ?? null
     }
     setBusy(true)
     try {
@@ -117,36 +105,6 @@ export default function SettingsScreen(): ReactElement {
             )}
           </div>
         </div>
-      </Card>
-
-      <Card title="Acceleration">
-        <label className="flex items-start gap-3 rounded-lg border px-3 py-2.5 text-sm" style={{ borderColor: 'var(--a64-border)', background: 'var(--a64-panel2)' }}>
-          <input
-            type="checkbox"
-            className="mt-0.5"
-            checked={whpxEnabled}
-            onChange={(e) => {
-              // Apply right away: a checkbox that only moves on "Save" reads as
-              // broken, and the value was saved before the state came back.
-              const next = e.target.checked
-              setWhpxEnabled(next)
-              void save(next)
-            }}
-          />
-          <span>
-            <span className="font-medium">Use WHPX (Windows Hypervisor Platform)</span>
-            <span className="mt-0.5 block text-xs" style={{ color: 'var(--a64-muted)' }}>
-              {whpxEnabled
-                ? 'VMs with Acceleration "Auto" start with WHPX. Two things must be right: the Windows feature and a QEMU build compiled with WHPX - the Dashboard tile reports both.'
-                : 'VMs with Acceleration "Auto" start with TCG (multi-threaded). WHPX virtualises x86 guests natively but usually cannot run an ARM64 guest on an x86 PC, so it stays off unless you ask for it.'}
-            </span>
-            <span className="mt-1 block text-xs" style={{ color: host?.whpx?.qemuSupportsWhpx ? 'var(--a64-good)' : 'var(--a64-warn)' }}>
-              {host?.whpx?.qemuSupportsWhpx
-                ? 'The installed QEMU was built with WHPX.'
-                : 'The installed QEMU was built without WHPX - install a WHPX-enabled build from the Dashboard tile.'}
-            </span>
-          </span>
-        </label>
       </Card>
 
       <Card title="Virtual machines">
@@ -221,3 +179,5 @@ export default function SettingsScreen(): ReactElement {
     </div>
   )
 }
+
+

@@ -9,9 +9,8 @@ import { existsSync, mkdirSync, copyFileSync, statSync, openSync, readSync, clos
 import { basename, dirname, join } from 'node:path'
 import { cpus, totalmem } from 'node:os'
 import net from 'node:net'
-import type { AccelMode, AppConfig, HostInfo, RunningVm, StartResult, VmConfig, VmRuntimeEvent } from '../shared/types'
-import { ACCEL_TCG, EDK2_FIRMWARE, QEMU_BINARY, QEMU_IMG } from './qemuConsts'
-import { findWhpxBuild, getWhpxState } from './whpx'
+import type { AppConfig, HostInfo, RunningVm, StartResult, VmConfig, VmRuntimeEvent } from '../shared/types'
+import { ACCEL_ARG, EDK2_FIRMWARE, QEMU_BINARY, QEMU_IMG } from './qemuConsts'
 
 export interface QemuDetection {
   qemuPath: string | null
@@ -247,16 +246,8 @@ export async function detectQemu(customPath: string | null): Promise<QemuDetecti
   return fallback ?? { qemuPath: null, qemuImgPath: null, qemuVersion: null, firmwarePath: null }
 }
 
-/** Where installers found next to an installed QEMU are looked for. */
-function installerDirs(qemuPath: string | null, downloadDir: string | null): string[] {
-  const dirs: string[] = []
-  if (qemuPath) dirs.push(dirname(qemuPath))
-  if (downloadDir) dirs.push(downloadDir)
-  return dirs
-}
-
 /** Gathers host capability info shown on the Dashboard. */
-export async function gatherHostInfo(config: AppConfig, downloadDir: string | null = null): Promise<HostInfo> {
+export async function gatherHostInfo(config: AppConfig): Promise<HostInfo> {
   const d = await detectQemu(config.qemuPath)
   const cpuModel = cpus()[0]?.model ?? null
   const totalRamMb = Math.round(totalmem() / (1024 * 1024))
@@ -265,11 +256,6 @@ export async function gatherHostInfo(config: AppConfig, downloadDir: string | nu
     qemuPath: d.qemuPath,
     qemuVersion: d.qemuVersion,
     firmwarePath: d.firmwarePath,
-    whpx: await getWhpxState(
-      d.qemuPath,
-      findWhpxBuild(installerDirs(d.qemuPath, downloadDir), downloadDir ? downloadDir + '\\whpx-builds.json' : null).path ??
-        config.whpxBuild
-    ),
     cpuName: cpuModel,
     cpuCount: cpus().length,
     totalRamMb
@@ -280,30 +266,6 @@ export async function gatherHostInfo(config: AppConfig, downloadDir: string | nu
 export function effectiveFirmware(detection: QemuDetection, vm: VmConfig): string | null {
   if (vm.firmwarePath) return vm.firmwarePath
   return detection.firmwarePath
-}
-
-/**
- * Which accelerator a VM will really use, given the host preference.
- *
- * 'auto' means "use WHPX when the host says so, otherwise TCG". Turning WHPX off
- * in the app therefore also overrides a VM that was created while it was on,
- * instead of leaving every old VM on a slower, nested-hypervisor path.
- */
-export function effectiveAccel(vm: VmConfig, whpxEnabled: boolean): AccelMode {
-  if (vm.accel === 'tcg') return 'tcg'
-  if (vm.accel === 'whpx' || vm.accel === 'auto') return whpxEnabled ? 'whpx' : 'tcg'
-  return 'tcg'
-}
-
-/** Maps a VM (and the host preference) to the value QEMU's -accel flag expects. */
-export function accelArg(vm: VmConfig, whpxEnabled = false): string {
-  switch (effectiveAccel(vm, whpxEnabled)) {
-    case 'whpx':
-      return 'whpx,kernel-irqchip=off'
-    case 'tcg':
-    default:
-      return ACCEL_TCG
-  }
 }
 
 /** Escapes a path for use inside a QEMU option value: commas separate
@@ -321,7 +283,6 @@ export function buildQemuArgs(
   vm: VmConfig,
   firmwarePath: string | null,
   varsPath: string,
-  accel: string,
   unattendIsoPath?: string | null,
   isoPath?: string | null,
   driversIsoPath?: string | null
@@ -337,7 +298,7 @@ export function buildQemuArgs(
     '-smp', String(vm.cpus),
     '-m', String(vm.ramMb)
   ]
-  args.push('-accel', accel)
+  args.push('-accel', ACCEL_ARG)
   // A VM that still needs Windows installed boots the ISO first (order=dc).
   // Once Setup has rebooted - or the user marked the VM installed - the disk
   // wins (order=c), so an attached ISO can no longer restart Setup forever.
@@ -926,7 +887,7 @@ export class QemuManager extends EventEmitter {
     }
   }
 
-  async start(vm: VmConfig, qemuPath: string, firmwarePath: string | null, varsPath: string, accel: string, isoPath?: string | null, unattendIsoPath?: string | null, driversIsoPath?: string | null): Promise<StartResult> {
+  async start(vm: VmConfig, qemuPath: string, firmwarePath: string | null, varsPath: string, isoPath?: string | null, unattendIsoPath?: string | null, driversIsoPath?: string | null): Promise<StartResult> {
     if (this.processes.has(vm.id)) {
       return { ok: false, message: 'This VM is already running.' }
     }
@@ -938,7 +899,7 @@ export class QemuManager extends EventEmitter {
     }
     ensureVarsFile(firmwarePath, varsPath)
 
-    const args = buildQemuArgs(vm, firmwarePath, varsPath, accel, unattendIsoPath, isoPath, driversIsoPath)
+    const args = buildQemuArgs(vm, firmwarePath, varsPath, unattendIsoPath, isoPath, driversIsoPath)
     let qmpPort: number | null = null
     if (vm.os === 'windows11-arm64' && !vm.installed) {
       // QMP socket so the install can be driven: press the boot prompt key and
@@ -1142,3 +1103,6 @@ export class QemuManager extends EventEmitter {
     return this.processes.get(id)?.vncPort ?? null
   }
 }
+
+
+
