@@ -271,17 +271,33 @@ async function resolveWindows11IsoOnce(locale: string): Promise<{ url: string; f
   throw new Error('No ARM64 image was offered for the selected language.')
 }
 
-/** Resolves the newest official QEMU for Windows installer. */
+/** Newest installer known to produce a working QEMU (11.0.93, v11.1.0-rc3).
+ *  Later builds on the mirror are development releases: 12.0.0-rc3 (20261205)
+ *  installs without the OpenSSL DLLs that its own libspice-server/libssh
+ *  import, so qemu-system-aarch64.exe dies with 0xC0000135 on a fresh machine.
+ *  Bump this only after checking that a newer build starts. */
+const QEMU_KNOWN_GOOD_BUILD = '20260805'
+
+/** Resolves a QEMU installer that is known to run, preferring the newest build
+ *  at or below QEMU_KNOWN_GOOD_BUILD. Older installers live in year folders. */
 export async function resolveQemuInstaller(): Promise<{ url: string; fileName: string; sizeBytes: number | null }> {
-  const html = await fetchText(QEMU_LISTING)
-  const files: Array<{ name: string; date: string }> = []
-  for (const match of html.matchAll(QEMU_SETUP_RE)) {
-    files.push({ name: match[1], date: match[2] })
+  const candidates: Array<{ name: string; date: string; base: string }> = []
+  for (const base of [QEMU_LISTING, `${QEMU_LISTING}2026/`]) {
+    try {
+      const html = await fetchText(base)
+      for (const match of html.matchAll(QEMU_SETUP_RE)) {
+        candidates.push({ name: match[1], date: match[2], base })
+      }
+    } catch {
+      // One mirror layout being unreachable must not lose the other.
+    }
   }
-  if (files.length === 0) throw new Error('Could not determine the latest QEMU installer version.')
-  files.sort((a, b) => (a.date < b.date ? 1 : -1))
-  const url = `${QEMU_LISTING}${files[0].name}`
-  return { url, fileName: files[0].name, sizeBytes: await headContentLength(url) }
+  if (candidates.length === 0) throw new Error('Could not determine the latest QEMU installer version.')
+  const usable = candidates.filter((c) => c.date <= QEMU_KNOWN_GOOD_BUILD)
+  const pool = usable.length > 0 ? usable : candidates
+  pool.sort((a, b) => (a.date < b.date ? 1 : -1))
+  const url = `${pool[0].base}${pool[0].name}`
+  return { url, fileName: pool[0].name, sizeBytes: await headContentLength(url) }
 }
 
 export interface ResolveResult {
