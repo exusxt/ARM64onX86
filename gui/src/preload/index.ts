@@ -3,7 +3,7 @@
 // method is a thin ipcRenderer.invoke/send wrapper over the main-process IPC.
 
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
-import type { AppConfig, ComponentCheck, DownloadEvent, DownloadJobId, HostInfo, LogEntry, OpResult, RunningVm, SetupEvent, StartResult, UpdateStatus, VmConfig, VmRuntimeEvent, VncFrame, VncInput, VncStatus } from '../shared/types'
+import type { AppConfig, ComponentCheck, DownloadEvent, DownloadJobId, HostInfo, LogEntry, OpResult, RunningVm, SetupEvent, StartResult, UpdateStatus, VmConfig, VmRuntimeEvent, VncFrame, VncInput, VncStatus, WhpxResult } from '../shared/types'
 
 const api = {
   // App + config.
@@ -13,6 +13,10 @@ const api = {
 
   // QEMU / host detection.
   detectQemu: (): Promise<HostInfo> => ipcRenderer.invoke('qemu:detect'),
+
+  // Windows hypervisor platform (optional Windows feature).
+  whpxInstall: (): Promise<WhpxResult> => ipcRenderer.invoke('whpx:install'),
+  whpxUninstall: (): Promise<WhpxResult> => ipcRenderer.invoke('whpx:uninstall'),
 
   // VM library.
   listVms: (): Promise<VmConfig[]> => ipcRenderer.invoke('vms:list'),

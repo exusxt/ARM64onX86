@@ -5,6 +5,7 @@ import { useApp } from '../state'
 import { Card, Pill, Stat } from '../components/Ui'
 import { StartVmButton } from '../components/StartVmButton'
 import { InstallGuide } from '../components/InstallGuide'
+import { WhpxStat } from '../components/WhpxStat'
 
 /** The steps of the one-click flow, in the order the main process runs them. */
 const SETUP_STEPS: Array<{ phase: SetupPhase; label: string }> = [
@@ -158,15 +159,7 @@ export default function Dashboard(): ReactElement {
           }
           sub={host?.qemuInstalled ? (host.firmwarePath ? 'UEFI firmware found' : 'firmware missing') : undefined}
         />
-        <Stat
-          label="WHPX"
-          value={
-            <span style={{ color: host?.whpxAvailable ? 'var(--a64-good)' : 'var(--a64-muted)' }}>
-              {host?.whpxAvailable ? 'available' : 'not enabled'}
-            </span>
-          }
-          sub="hardware acceleration"
-        />
+        <WhpxStat host={host} onChanged={() => void refreshHost()} />
       </div>
 
       <div className="grid gap-4 lg:grid-cols-2">

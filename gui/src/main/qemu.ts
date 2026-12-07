@@ -11,6 +11,7 @@ import { cpus, totalmem } from 'node:os'
 import net from 'node:net'
 import type { AppConfig, HostInfo, RunningVm, StartResult, VmConfig, VmRuntimeEvent } from '../shared/types'
 import { ACCEL_TCG, EDK2_FIRMWARE, QEMU_BINARY, QEMU_IMG } from './qemuConsts'
+import { getWhpxState } from './whpx'
 
 export interface QemuDetection {
   qemuPath: string | null
@@ -272,6 +273,7 @@ export async function gatherHostInfo(config: AppConfig): Promise<HostInfo> {
     qemuVersion: d.qemuVersion,
     firmwarePath: d.firmwarePath,
     whpxAvailable: await whpxAvailable(d.qemuPath),
+    whpx: await getWhpxState(),
     cpuName: cpuModel,
     cpuCount: cpus().length,
     totalRamMb

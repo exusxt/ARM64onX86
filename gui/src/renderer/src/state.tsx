@@ -50,19 +50,36 @@ export function AppProvider({ children }: { children: ReactNode }): ReactElement
   const toastId = useRef(0)
 
   const refreshHost = useCallback(async () => {
-    setHost(await window.api.detectQemu())
+    try {
+      setHost(await window.api.detectQemu())
+    } catch {
+      // Detection asks Windows / DISM and can fail; never leave the promise
+      // unhandled, the next refresh retries.
+    }
   }, [])
 
   const refreshVms = useCallback(async () => {
-    setVms(await window.api.listVms())
+    try {
+      setVms(await window.api.listVms())
+    } catch {
+      // Transient IPC failure: keep the list that is shown.
+    }
   }, [])
 
   const refreshRunning = useCallback(async () => {
-    setRunning(await window.api.runningVms())
+    try {
+      setRunning(await window.api.runningVms())
+    } catch {
+      // Transient IPC failure: keep the list that is shown.
+    }
   }, [])
 
   const refresh = useCallback(async () => {
-    setConfig(await window.api.config())
+    try {
+      setConfig(await window.api.config())
+    } catch {
+      // Keep the previous config when the main process is busy.
+    }
     await Promise.all([refreshHost(), refreshVms(), refreshRunning()])
   }, [refreshHost, refreshVms, refreshRunning])
 

@@ -27,6 +27,12 @@ moved again. The list below is what is still open.
   when the guest agent proves the drivers and guest tools are installed.
 - **The window can be moved.** The frameless window had no drag region; the
   title bar now sets `-webkit-app-region: drag` and the buttons `no-drag`.
+- **WHPX can be installed and uninstalled from the Dashboard.** The tile toggles
+  the Windows optional feature *Windows hypervisor platform* through
+  `dism /online /enable-feature|/disable-feature /featurename:HypervisorPlatform
+  /all /norestart`, refuses while a VM runs, and reports the restart. It needs
+  an elevated app and the exact state can only be read elevated; unelevated it
+  is inferred from `WinHvPlatform.dll`.
 
 ## Still missing
 
@@ -37,33 +43,37 @@ moved again. The list below is what is still open.
    in place, but the last observed failure (`0x80070001 - 0x40030`) was never
    confirmed fixed against a real ISO. Boot a VM with automatic setup and watch
    the app log: it now prints the guest setup log or the Setup log excerpt.
-2. **Disk interface.** The default stays `usb-storage`; switching to virtio-blk
+2. **Self-elevation for WHPX.** The Dashboard button explains that administrator
+   rights are needed but cannot raise a UAC prompt itself; running the app
+   elevated (or shipping a scheduled-task/COM shim for `dism`) would make it one
+   click.
+3. **Disk interface.** The default stays `usb-storage`; switching to virtio-blk
    after the drivers are installed is not implemented (a wrong switch makes an
    installed VM unbootable).
 
 ### P1 - release plumbing
 
-3. **Update publishing.** `electron-updater` needs GitHub Releases carrying
+4. **Update publishing.** `electron-updater` needs GitHub Releases carrying
    `latest.yml` and the `.blockmap` from an electron-builder publish run
    (`GH_TOKEN`); the build writes them, uploading them is a release step.
-4. **Code signing.** The NSIS installer and the app are unsigned; Windows shows
+5. **Code signing.** The NSIS installer and the app are unsigned; Windows shows
    SmartScreen warnings.
 
 ### P2 - polish
 
-5. **Console performance.** Raw encoding is ~1.9 MB per full frame; add
+6. **Console performance.** Raw encoding is ~1.9 MB per full frame; add
    `zrle`/`tight` decoding and skip unchanged frames.
-6. **Console features.** No clipboard, zoom/fit toggle, reconnect backoff UI,
+7. **Console features.** No clipboard, zoom/fit toggle, reconnect backoff UI,
    multi-monitor or cursor shape handling.
-7. **Answer-file coverage.** Only the regional/account pages already listed are
+8. **Answer-file coverage.** Only the regional/account pages already listed are
    pre-answered; a page that still appears pauses the install (click in the
    console, or extend the answer file).
-8. **Download integrity.** Resume works per file, content is verified by size
+9. **Download integrity.** Resume works per file, content is verified by size
    only (no hash / ETag).
-9. **Tests.** No unit tests for arg building, RFB framing, the answer file or
+10. **Tests.** No unit tests for arg building, RFB framing, the answer file or
    the ISO writer/reader, and no CI coverage of the installer flow.
-10. **Localisation.** UI is English-only, no i18n scaffolding.
-11. **VM management.** No snapshots, disk resize, export/import or clone.
+11. **Localisation.** UI is English-only, no i18n scaffolding.
+12. **VM management.** No snapshots, disk resize, export/import or clone.
 
 ## Notes for the next session
 

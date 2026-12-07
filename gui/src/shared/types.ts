@@ -92,6 +92,31 @@ export interface VmConfig {
   createdAt: string
 }
 
+/**
+ * Windows hypervisor platform: the optional feature QEMU needs for
+ * '-accel whpx'. It can be enabled or disabled from the Dashboard, which needs
+ * administrator rights and a restart of Windows.
+ */
+export interface WhpxState {
+  /** The optional feature is enabled (or Windows reports no opinion). */
+  featureEnabled: boolean
+  /** True when Windows itself answered, false when the state is inferred. */
+  managed: boolean
+  /** WinHvPlatform.dll and WinHvEmulation.dll exist. */
+  dllsPresent: boolean
+  /** This app runs elevated and can therefore change the feature. */
+  elevated: boolean
+  /** Why the state is approximate, when it is. */
+  note?: string
+}
+
+export interface WhpxResult {
+  ok: boolean
+  message: string
+  /** Windows must restart before the platform is usable. */
+  rebootRequired: boolean
+}
+
 /** Everything the app knows about the host's QEMU installation. */
 export interface HostInfo {
   qemuInstalled: boolean
@@ -99,6 +124,8 @@ export interface HostInfo {
   qemuVersion: string | null
   firmwarePath: string | null
   whpxAvailable: boolean
+  /** Detail for the WHPX control on the Dashboard. */
+  whpx: WhpxState
   cpuName: string | null
   cpuCount: number
   totalRamMb: number

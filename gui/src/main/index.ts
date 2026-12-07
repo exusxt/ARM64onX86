@@ -5,7 +5,7 @@ import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import { createWriteStream, existsSync, mkdirSync, statSync, type WriteStream } from 'node:fs'
 import { copyFile, readFile, mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
-import type { AppConfig, ComponentCheck, DownloadEvent, DownloadJobId, HostInfo, LogEntry, OpResult, RunningVm, SetupEvent, StartResult, UpdateStatus, VmConfig, VmRuntimeEvent, VncInput } from '../shared/types'
+import type { AppConfig, ComponentCheck, DownloadEvent, DownloadJobId, HostInfo, LogEntry, OpResult, RunningVm, SetupEvent, StartResult, UpdateStatus, VmConfig, VmRuntimeEvent, VncInput, WhpxResult } from '../shared/types'
 import { Store, defaultVm, ensureCredentials } from './vms'
 import {
   QemuManager,
@@ -29,6 +29,7 @@ import { checkForUpdates, currentUpdateStatus, initUpdater, installUpdate } from
 import { DEFAULT_IMAGE_INDEX, GUEST_TOOLS_PORT, buildUnattendedPackage, readIsoRootFiles } from './unattend'
 import { MOUNT_SCRIPT, MOUNT_SCRIPT_FILENAME, writeMountScript, GuestFileServer, writeInstallGuestToolsScript, INSTALL_GUEST_TOOLS_FILENAME, type SaveScriptResult, type GuestToolsPrepareResult } from './tools'
 import { VncBridge } from './vncBridge'
+import { setWhpxEnabled } from './whpx'
 
 let mainWindow: BrowserWindow | null = null
 let store: Store | null = null
@@ -484,6 +485,23 @@ async function startVmById(id: string): Promise<StartResult> {
   return manager!.start(vm, det.qemuPath, effectiveFirmware(det, vm), store!.varsPath(vm), accelArg(vm), isoPath, unattendIso, driversIso)
 }
 
+/** Enables or disables the WHPX optional feature and refreshes the host tile. */
+async function setWhpx(action: 'enable' | 'disable'): Promise<WhpxResult> {
+  // A running VM must not be pulled out from under the user.
+  const running = manager?.running() ?? []
+  if (running.length > 0) {
+    return {
+      ok: false,
+      message: 'Stop the running virtual machine(s) first: Windows restarts the hypervisor platform, which ends every VM.',
+      rebootRequired: false
+    }
+  }
+  const res = await setWhpxEnabled(action === 'enable')
+  // The Dashboard must not keep showing the old state.
+  mainWindow?.webContents.send('host:changed')
+  return res
+}
+
 function registerIpc(): void {
   if (!store || !manager) return
 
@@ -497,6 +515,11 @@ function registerIpc(): void {
 
   // QEMU / host detection.
   ipcMain.handle('qemu:detect', (): Promise<HostInfo> => gatherHostInfo(store!.loadConfig()))
+
+  // Windows hypervisor platform: the optional Windows feature behind
+  // '-accel whpx'. Both directions need administrator rights and a restart.
+  ipcMain.handle('whpx:install', (): Promise<WhpxResult> => setWhpx('enable'))
+  ipcMain.handle('whpx:uninstall', (): Promise<WhpxResult> => setWhpx('disable'))
 
   // VM library.
   ipcMain.handle('vms:list', (): VmConfig[] => store!.listVms())

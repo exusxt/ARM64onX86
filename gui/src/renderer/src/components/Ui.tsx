@@ -16,7 +16,7 @@ export function Card({ title, action, children, className = '' }: { title?: Reac
   )
 }
 
-export function Stat({ label, value, sub }: { label: string; value: ReactNode; sub?: string }): ReactElement {
+export function Stat({ label, value, sub }: { label: string; value: ReactNode; sub?: ReactNode }): ReactElement {
   return (
     <div className="panel min-w-0 p-4">
       <div className="text-[11px] font-medium uppercase tracking-wider" style={{ color: 'var(--a64-muted)' }}>

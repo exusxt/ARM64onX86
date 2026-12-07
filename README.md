@@ -206,7 +206,7 @@ tools/                   host + guest helper scripts (VHDX provisioning, mount)
 | --- | --- | --- |
 | Machine | `virt` | ARM64 "virt" platform (no `highmem`, matching the working recipe) |
 | CPU | `max,pauth-impdef=on` | `pauth-impdef=on` is required, otherwise Windows' boot manager dead-loops under TCG |
-| Accel | `tcg` | WHPX cannot run ARM64 guests here, so TCG is the only working choice |
+| Accel | `tcg` | WHPX cannot run ARM64 guests here, so TCG is the only working choice; the Dashboard can install or uninstall the WHPX Windows feature for experiments |
 | UEFI | `edk2-aarch64-code.fd` | ships with QEMU; per-VM writable `vars` copy |
 | Display | Embedded (VNC) | `ramfb` framebuffer on `127.0.0.1`, painted in the app's Viewer |
 | Network | user NAT | `virtio-net-pci` |
@@ -250,6 +250,15 @@ npm run dist:win    # package an installer with electron-builder
   bursts of automated requests. Wait ~a minute and retry.
 - **I have QEMU already** — just set its path in Settings; detection also scans
   `C:\qemu` and your `PATH`.
+- **WHPX is askew** — the Dashboard's WHPX tile shows *Install WHPX (Optional)* or
+  *Uninstall WHPX* depending on the state of the Windows optional feature
+  *Windows hypervisor platform*. Both directions run
+  `dism /online /enable-feature /featurename:HypervisorPlatform /all /norestart`,
+  so they need the app to run as administrator (no UAC prompt is raised for you)
+  and Windows has to restart before the change applies. VMs must be stopped
+  first, because restarting the platform ends them. Without elevation the tile
+  reports an approximate state, sampled from `WinHvPlatform.dll`. WHPX does not
+  run ARM64 guests on this QEMU build, so TCG stays the default either way.
 
 ## Legal & licensing
 
