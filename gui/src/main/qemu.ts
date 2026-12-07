@@ -144,40 +144,71 @@ function findFirmware(qemuPath: string): string | null {
   return null
 }
 
+/** Sink for detection diagnostics. index.ts points it at the app's log file,
+ *  so a machine where detection fails can report why from the Console screen. */
+let detectionNote: (message: string) => void = () => {}
+
+export function setDetectionLog(fn: (message: string) => void): void {
+  detectionNote = fn
+}
+
 /** Detects the QEMU binary, qemu-img and the aarch64 UEFI firmware. */
 export async function detectQemu(customPath: string | null): Promise<QemuDetection> {
   const seen = new Set<string>()
   // A working binary without firmware is kept only as a last resort, so a
   // complete install further down the list can still win.
   let fallback: QemuDetection | null = null
-  for (const entry of qemuSearchPaths(customPath)) {
+  const entries = qemuSearchPaths(customPath)
+  for (const entry of entries) {
     const qemuPath = candidateBinary(entry)
     if (!qemuPath) continue
     const key = qemuPath.toLowerCase()
     if (seen.has(key)) continue
     seen.add(key)
 
-    // A file that exists but cannot run is a partial or broken install —
-    // never report that as "QEMU installed".
     const versionLine = await probeVersion(qemuPath)
-    if (!versionLine) continue
+    const firmwarePath = findFirmware(qemuPath)
+    // A binary that exists but cannot answer '--version' is normally a partial
+    // install. A standard install that ships the ARM64 firmware is complete
+    // even when that first launch timed out (the antivirus scanning a freshly
+    // written executable can exceed the probe timeout), so keep it instead of
+    // telling the user QEMU is missing.
+    if (!versionLine && !firmwarePath) {
+      detectionNote(`${qemuPath} was ignored: it did not answer --version and no ARM64 firmware was found next to it.`)
+      continue
+    }
+    if (!versionLine) {
+      detectionNote(`${qemuPath} did not answer --version, but its ARM64 firmware is present, so it is used.`)
+    }
 
     const detection: QemuDetection = {
       qemuPath,
       qemuImgPath: toolPath(dirname(qemuPath), QEMU_IMG),
       qemuVersion: versionLine,
-      firmwarePath: findFirmware(qemuPath)
+      firmwarePath
     }
     if (detection.firmwarePath) return detection
     if (!fallback) fallback = detection
   }
+  if (!fallback) {
+    detectionNote(`No QEMU install was found. Searched: ${entries.slice(0, 12).join(' | ')}`)
+  }
   return fallback ?? { qemuPath: null, qemuImgPath: null, qemuVersion: null, firmwarePath: null }
 }
 
-/** Detects whether Windows Hypervisor Platform is enabled via its DLLs. */
-export function whpxAvailable(): boolean {
+/** True when this QEMU binary can actually use WHPX. The Windows APIs being
+ *  present is not enough: a build compiled without WHPX rejects '-accel whpx'
+ *  at startup, so the Dashboard must not promise hardware acceleration for it. */
+export async function whpxAvailable(qemuPath: string | null): Promise<boolean> {
   if (process.platform !== 'win32') return false
-  return existsSync('C:\\Windows\\System32\\WinHvPlatform.dll') && existsSync('C:\\Windows\\System32\\WinHvEmulation.dll')
+  if (!existsSync('C:\\Windows\\System32\\WinHvPlatform.dll') || !existsSync('C:\\Windows\\System32\\WinHvEmulation.dll')) {
+    return false
+  }
+  if (!qemuPath) return true
+  const out = await runForOutput(qemuPath, ['-accel', 'help'], 6000)
+  // A probe that fails for an unrelated reason keeps the optimistic answer.
+  if (out === null) return true
+  return /\bwhpx\b/i.test(out)
 }
 
 /** Gathers host capability info shown on the Dashboard. */
@@ -190,7 +221,7 @@ export async function gatherHostInfo(config: AppConfig): Promise<HostInfo> {
     qemuPath: d.qemuPath,
     qemuVersion: d.qemuVersion,
     firmwarePath: d.firmwarePath,
-    whpxAvailable: whpxAvailable(),
+    whpxAvailable: await whpxAvailable(d.qemuPath),
     cpuName: cpuModel,
     cpuCount: cpus().length,
     totalRamMb

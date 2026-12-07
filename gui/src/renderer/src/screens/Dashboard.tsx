@@ -151,7 +151,7 @@ export default function Dashboard(): ReactElement {
           label="QEMU"
           value={
             <span style={{ color: host?.qemuInstalled ? 'var(--a64-good)' : 'var(--a64-bad)' }}>
-              {host?.qemuVersion ?? 'not installed'}
+              {host?.qemuInstalled ? (host.qemuVersion ?? 'detected') : 'not installed'}
             </span>
           }
           sub={host?.qemuInstalled ? (host.firmwarePath ? 'UEFI firmware found' : 'firmware missing') : undefined}

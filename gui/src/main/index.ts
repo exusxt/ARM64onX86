@@ -7,7 +7,7 @@ import { copyFile, readFile, mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { AppConfig, ComponentCheck, DownloadEvent, DownloadJobId, HostInfo, LogEntry, OpResult, RunningVm, SetupEvent, StartResult, UpdateStatus, VmConfig, VmRuntimeEvent, VncInput } from '../shared/types'
 import { Store, defaultVm, ensureCredentials } from './vms'
-import { QemuManager, accelArg, createDisk, createVhdx, detectQemu, effectiveFirmware, gatherHostInfo, inspectBootArch } from './qemu'
+import { QemuManager, accelArg, createDisk, createVhdx, detectQemu, effectiveFirmware, gatherHostInfo, inspectBootArch, setDetectionLog, whpxAvailable } from './qemu'
 import { DownloadManager, qemuBuildFromName, type ResolveResult } from './downloads'
 import { checkForUpdates, currentUpdateStatus, initUpdater, installUpdate } from './updater'
 import { buildUnattendedPackage } from './unattend'
@@ -52,6 +52,13 @@ function ensureLogStream(): void {
     // Logging is best-effort; never let a full disk take the app down.
   })
 }
+
+// Detection failures are written to the same log the Console screen replays, so
+// a machine where QEMU is not found says which paths were checked and why.
+setDetectionLog((message) => {
+  ensureLogStream()
+  logStream?.write(`[${new Date().toISOString()}] info: ${message}\n`)
+})
 
 async function readLogHistory(): Promise<LogEntry[]> {
   if (!existsSync(logFile())) return []
@@ -333,6 +340,13 @@ async function startVmById(id: string): Promise<StartResult> {
   const det = await detectQemu(cfg.qemuPath)
   if (!det.qemuPath) {
     return { ok: false, message: 'qemu-system-aarch64.exe was not found. Install QEMU or set its path in Settings.' }
+  }
+  // QEMU aborts with "invalid accelerator whpx" when its build has no WHPX, but
+  // the Windows APIs existing made the app offer it. Say what to change instead.
+  if (vm.accel === 'whpx' && !(await whpxAvailable(det.qemuPath))) {
+    return fail(
+      'This QEMU build has no WHPX support, so hardware acceleration cannot be used. Edit the VM and set Acceleration to Auto (TCG), or install a QEMU build with WHPX.'
+    )
   }
   if (!vm.diskCreated || !existsSync(vm.diskPath)) {
     return { ok: false, message: 'This VM has no virtual disk yet. Create the disk before starting.' }
