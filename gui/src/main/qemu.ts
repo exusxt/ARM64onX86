@@ -197,6 +197,11 @@ export function setDetectionLog(fn: (message: string) => void): void {
   detectionNote = fn
 }
 
+/** Writes one line to the same log the Console screen replays. */
+export function noteDetection(message: string): void {
+  detectionNote(message)
+}
+
 /** Detects the QEMU binary, qemu-img and the aarch64 UEFI firmware. */
 export async function detectQemu(customPath: string | null): Promise<QemuDetection> {
   const seen = new Set<string>()
@@ -364,10 +369,16 @@ export function buildQemuArgs(
   }
 
   // Answer-file ISO for the automatic Windows install; harmless on later
-  // boots (Setup only consumes it during an actual install).
+  // boots (Setup only consumes it during an actual install). It is offered
+  // twice, because Windows Setup looks for Autounattend.xml on every CD-ROM
+  // drive and a USB CD only appears once WinPE has brought up USB mass
+  // storage: the SATA copy rides on storahci/cdrom.sys, which WinPE always has.
   if (unattendIsoPath && existsSync(unattendIsoPath)) {
     args.push('-drive', `file=${q(unattendIsoPath)},if=none,id=ud0,readonly=on,media=cdrom`)
     args.push('-device', 'usb-storage,drive=ud0')
+    args.push('-drive', `file=${q(unattendIsoPath)},if=none,id=ud1,readonly=on,media=cdrom`)
+    args.push('-device', 'ich9-ahci,id=ahci0')
+    args.push('-device', 'ide-cd,drive=ud1,bus=ahci0.2')
   }
 
   // virtio-win drivers ISO, attached as a second CD so Windows Setup can load
@@ -853,6 +864,7 @@ export class QemuManager extends EventEmitter {
 
     let proc: ChildProcessWithoutNullStreams
     try {
+      noteDetection(`QEMU command: ${args.join(' ')}`)
       proc = spawn(qemuPath, args, { windowsHide: false })
     } catch (e) {
       return { ok: false, message: e instanceof Error ? e.message : String(e) }

@@ -18,6 +18,7 @@ import {
   effectiveFirmware,
   gatherHostInfo,
   inspectBootArch,
+  noteDetection,
   runQemuVersion,
   setDetectionLog,
   whpxAvailable,
@@ -413,13 +414,23 @@ async function startVmById(id: string): Promise<StartResult> {
   let unattendIso: string | null = null
   if (vm.unattended && isoPath) {
     try {
-      unattendIso = buildUnattendedPackage(vm, downloads!.downloadsDir(), app.getPath('userData'), {
+      const built = buildUnattendedPackage(vm, downloads!.downloadsDir(), app.getPath('userData'), {
         virtioDrivers: Boolean(driversIso)
-      }).isoPath
+      })
+      unattendIso = built.isoPath
+      noteDetection(
+        `unattended answer ISO: ${built.isoPath} (${statSync(built.isoPath).size} bytes, guest tools ${built.hasGuestTools ? 'included' : 'missing'})`
+      )
     } catch (e) {
       // Never block the VM from booting because the ISO build failed.
+      const message = e instanceof Error ? e.message : String(e)
+      noteDetection(`unattended answer ISO could not be built: ${message}`)
       console.error('unattended ISO build failed:', e)
     }
+  } else {
+    noteDetection(
+      `automatic setup is off for this VM (unattended=${vm.unattended}, ISO=${isoPath ? 'attached' : 'none'}), so no answer file is attached`
+    )
   }
   return manager!.start(vm, det.qemuPath, effectiveFirmware(det, vm), store!.varsPath(vm), accelArg(vm), isoPath, unattendIso, driversIso)
 }
