@@ -7,7 +7,21 @@ import { copyFile, readFile, mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { AppConfig, ComponentCheck, DownloadEvent, DownloadJobId, HostInfo, LogEntry, OpResult, RunningVm, SetupEvent, StartResult, UpdateStatus, VmConfig, VmRuntimeEvent, VncInput } from '../shared/types'
 import { Store, defaultVm, ensureCredentials } from './vms'
-import { QemuManager, accelArg, createDisk, createVhdx, detectQemu, effectiveFirmware, gatherHostInfo, inspectBootArch, qemuRuns, setDetectionLog, whpxAvailable } from './qemu'
+import {
+  QemuManager,
+  accelArg,
+  createDisk,
+  createVhdx,
+  describeStartupExit,
+  detectQemu,
+  effectiveFirmware,
+  gatherHostInfo,
+  inspectBootArch,
+  runQemuVersion,
+  setDetectionLog,
+  whpxAvailable,
+  type QemuRun
+} from './qemu'
 import { DownloadManager, qemuBuildFromName, type ResolveResult } from './downloads'
 import { checkForUpdates, currentUpdateStatus, initUpdater, installUpdate } from './updater'
 import { buildUnattendedPackage } from './unattend'
@@ -30,6 +44,15 @@ function formatSize(bytes: number): string {
 
 /** Returns a start failure, persisting the reason to the log so it can be
  *  copied from the Console screen. */
+/** Explains why a QEMU binary that exists on disk cannot start, including the
+ *  Windows exit code that is the only clue when the loader kills it silently. */
+function qemuCannotRunMessage(qemuPath: string, run: QemuRun): string {
+  const code = run.code !== null ? ` (code ${run.code}, 0x${(run.code >>> 0).toString(16).toUpperCase()})` : ''
+  const cause = describeStartupExit(run.code) ?? 'Reinstall QEMU from the Downloads screen.'
+  const printed = run.output.trim() ? ` It printed: ${run.output.trim().slice(-300)}` : ''
+  return `QEMU is installed at ${qemuPath} but does not start on this PC${code}. ${cause}${printed}`
+}
+
 function fail(message: string): StartResult {
   ensureLogStream()
   logStream?.write(`[${new Date().toISOString()}] error: ${message}\n`)
@@ -351,10 +374,9 @@ async function startVmById(id: string): Promise<StartResult> {
   // Detection can accept an install from its firmware alone when --version does
   // not answer. Such a binary cannot run a VM either, so say so here instead of
   // launching it and reporting "no output from QEMU".
-  if (!det.qemuVersion && !(await qemuRuns(det.qemuPath))) {
-    return fail(
-      `QEMU is installed at ${det.qemuPath} but does not start on this PC (it exits without printing its version). Reinstall QEMU from the Downloads screen, or check that antivirus is not blocking it.`
-    )
+  if (!det.qemuVersion) {
+    const run = await runQemuVersion(det.qemuPath)
+    if (!run.ok) return fail(qemuCannotRunMessage(det.qemuPath, run))
   }
   if (!vm.diskCreated || !existsSync(vm.diskPath)) {
     return { ok: false, message: 'This VM has no virtual disk yet. Create the disk before starting.' }
@@ -539,6 +561,16 @@ function registerIpc(): void {
       // Installed or updated QEMU: the Dashboard's QEMU and firmware status
       // must not keep showing what was true before the install.
       mainWindow?.webContents.send('host:changed')
+      if (res.ok) {
+        // An install can complete while Windows still refuses to load the
+        // binary (missing DLLs, antivirus). Say that now instead of reporting a
+        // green status that fails the moment a VM starts.
+        const det = await detectQemu(store!.loadConfig().qemuPath)
+        if (det.qemuPath && !det.qemuVersion) {
+          const run = await runQemuVersion(det.qemuPath)
+          if (!run.ok) return { ok: false, message: qemuCannotRunMessage(det.qemuPath, run) }
+        }
+      }
     }
     return res
   })

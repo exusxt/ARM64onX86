@@ -126,9 +126,47 @@ async function probeVersion(exe: string): Promise<string | null> {
 
 /** True when the binary actually starts and prints its version. A complete
  *  install can be accepted from its firmware alone, so this is checked before a
- *  VM is handed to a binary that never answered at detection time. */
-export async function qemuRuns(qemuPath: string): Promise<boolean> {
-  return (await runForOutput(qemuPath, ['--version'], 15_000)) !== null
+ *  VM is handed to a binary that never answered at detection time. It keeps the
+ *  Windows exit code, which is the only clue when the loader kills the process
+ *  before it can print anything. */
+export interface QemuRun {
+  ok: boolean
+  /** Exit code when the process ran and failed; null when it could not launch. */
+  code: number | null
+  output: string
+}
+
+export async function runQemuVersion(qemuPath: string): Promise<QemuRun> {
+  return new Promise((resolve) => {
+    let out = ''
+    let done = false
+    const finish = (code: number | null): void => {
+      if (done) return
+      done = true
+      resolve({ ok: code === 0 && out.trim().length > 0, code, output: out })
+    }
+    try {
+      const child = spawn(qemuPath, ['--version'], { windowsHide: true })
+      child.stdout.on('data', (d: Buffer) => {
+        out += d.toString()
+      })
+      child.stderr.on('data', (d: Buffer) => {
+        out += d.toString()
+      })
+      child.on('error', () => finish(null))
+      child.on('close', (code) => finish(code))
+      setTimeout(() => {
+        try {
+          child.kill()
+        } catch {
+          // already gone
+        }
+        finish(null)
+      }, 15_000)
+    } catch {
+      resolve({ ok: false, code: null, output: '' })
+    }
+  })
 }
 
 /** Finds the ARM64 UEFI firmware for a QEMU binary, looking in the binary's
@@ -492,14 +530,15 @@ export async function inspectBootArch(isoPath: string): Promise<'arm64' | 'x64' 
 
 /** Explains the Windows NTSTATUS codes a QEMU child reports when it dies
  *  before printing anything, which otherwise looks like a silent failure. */
-function startupExitCause(raw: number): string | null {
+export function describeStartupExit(raw: number | null): string | null {
+  if (raw === null) return null
   switch (raw >>> 0) {
     case 0xc0000135:
       return 'Windows could not find QEMU\'s DLLs, so it never started. Reinstall QEMU from the Downloads screen, or check that antivirus did not remove files from its folder.'
     case 0xc0000142:
       return 'QEMU could not initialise its DLLs. Reinstall QEMU from the Downloads screen.'
     case 0xc000001d:
-      return 'This PC\'s CPU lacks an instruction QEMU needs, which is typical inside a virtual machine that does not pass the host CPU through.'
+      return 'QEMU hit an instruction this CPU does not support, so it was stopped by Windows.'
     case 0xc0000005:
       return 'QEMU crashed with an access violation before it could report anything.'
     default:
@@ -790,7 +829,7 @@ export class QemuManager extends EventEmitter {
         const tail = entry.stderrTail.trim()
         const raw = code ?? 0
         const hex = `0x${(raw >>> 0).toString(16).toUpperCase()}`
-        const cause = startupExitCause(raw)
+        const cause = describeStartupExit(raw)
         const why = tail ? `:\n${tail.slice(-1200)}` : ' QEMU produced no output before exiting.'
         this.emit('runtime', {
           type: 'error',
