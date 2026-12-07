@@ -79,7 +79,7 @@ function JobCard({
   check?: ComponentCheck
   onChanged: () => void
 }): ReactElement {
-  const { toast, refreshHost } = useApp()
+  const { toast, refreshHost, host } = useApp()
   const [state, setState] = useState<DownloadEvent>({ id: job.id, phase: 'idle' })
   const [busy, setBusy] = useState(false)
 
@@ -236,6 +236,17 @@ function JobCard({
         )}
 
         <div className="flex flex-wrap gap-2">
+          {/* A QEMU that is found but never answers --version cannot run a VM
+              (usually missing DLLs). Offer a reinstall instead of a dead end. */}
+          {job.id === 'qemu' &&
+            host?.qemuInstalled &&
+            !host.qemuVersion &&
+            check?.state !== 'outdated' &&
+            (state.phase === 'idle' || state.phase === 'done') && (
+              <button className="btn-primary" disabled={busy} onClick={() => void updateLatest()}>
+                <RotateCw size={14} /> Reinstall QEMU
+              </button>
+            )}
           {check?.state === 'outdated' && (state.phase === 'idle' || state.phase === 'done') && (
             <button className="btn-primary" disabled={busy} onClick={() => void updateLatest()}>
               <RotateCw size={14} /> Update to the newest version

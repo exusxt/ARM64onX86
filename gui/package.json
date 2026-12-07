@@ -1,7 +1,7 @@
 {
   "name": "arm64-on-x86",
   "productName": "ARM64onX86",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Run Windows 11 ARM64 virtual machines on x86 Windows PCs using QEMU.",
   "homepage": "https://github.com/exusxt/ARM64onX86",
   "main": "./out/main/index.js",
