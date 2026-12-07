@@ -174,18 +174,27 @@ export interface VmRuntimeEvent {
 }
 
 /** Steps of the one-click "set everything up and install Windows" flow. */
-export type SetupPhase = 'idle' | 'checking' | 'qemu' | 'iso' | 'tools' | 'vm' | 'starting' | 'done' | 'error'
+export type SetupPhase =
+  | 'idle'
+  | 'checking'
+  | 'qemu'
+  | 'iso'
+  | 'vm'
+  | 'tools'
+  | 'starting'
+  | 'done'
+  | 'error'
 
 /** Progress of the automatic setup flow, pushed main -> renderer. */
 export interface SetupEvent {
   phase: SetupPhase
   message: string
-  /** Optional second line with the numbers behind the step, e.g. byte counts, speed and time left. */
-  detail?: string
   /** 0..1 while a download is running, otherwise null. */
   progress: number | null
   /** Set once the VM has been created/started. */
   vmId?: string | null
+  /** Extra human-readable detail for the setup log (e.g. a check result). */
+  detail?: string
   error?: boolean
 }
 
@@ -201,6 +210,9 @@ export interface AppConfig {
   win11IsoPath: string | null
   /** Last resolved destination paths per download job (detected on startup). */
   downloadPaths: Partial<Record<DownloadJobId, string>>
+  /** Build date (YYYYMMDD) of the QEMU installer the app last installed, used
+   *  to tell whether a newer official Windows build has been published. */
+  qemuBuild: string | null
 }
 
 /** A downloadable resource shown on the Downloads screen. */
@@ -228,6 +240,24 @@ export interface DownloadInfo {
   destPath: string
 }
 
+/** How a downloadable component compares with what is on this PC. */
+export type ComponentState = 'missing' | 'current' | 'outdated' | 'unknown'
+
+/** Result of checking one download (QEMU, ISO, drivers, guest tools) against
+ *  what is already installed or stored on disk. */
+export interface ComponentCheck {
+  id: DownloadJobId
+  title: string
+  state: ComponentState
+  /** What the app has locally (a version, build date or file size). */
+  localVersion: string | null
+  /** What the upstream server currently offers, when it can be determined. */
+  latestVersion: string | null
+  message: string
+  /** Size of the newest file upstream, when known. */
+  sizeBytes: number | null
+}
+
 /** Current state of a download job, pushed main -> renderer. */
 export interface DownloadEvent {
   id: DownloadJobId
@@ -236,6 +266,27 @@ export interface DownloadEvent {
   receivedBytes?: number
   totalBytes?: number
   destPath?: string
+}
+
+/** State of the app's own auto-updater (electron-updater). */
+export type UpdatePhase =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'downloading'
+  | 'downloaded'
+  | 'not-available'
+  | 'error'
+  | 'disabled'
+
+export interface UpdateStatus {
+  phase: UpdatePhase
+  currentVersion: string
+  /** Version that is available/downloaded, when there is one. */
+  version: string | null
+  message: string
+  /** 0..1 while the update is downloading, otherwise null. */
+  progress: number | null
 }
 
 export const QEMU_BINARY = 'qemu-system-aarch64.exe'

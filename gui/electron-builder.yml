@@ -20,6 +20,15 @@ nsis:
   oneClick: false
   allowToChangeInstallationDirectory: true
   artifactName: ARM64onX86-Setup-${version}.${ext}
+  # In-app updates re-run this installer silently and relaunch the app.
+  allowElevation: true
 portable:
   artifactName: ARM64onX86-${version}-${arch}.${ext}
 npmRebuild: false
+# Source of the in-app updater: GitHub Releases. electron-builder writes
+# latest.yml and the blockmap next to the installer, and the app reads
+# app-update.yml from its resources at runtime.
+publish:
+  provider: github
+  owner: exusxt
+  repo: ARM64onX86

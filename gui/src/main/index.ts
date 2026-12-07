@@ -4,11 +4,12 @@
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import { createWriteStream, existsSync, mkdirSync, statSync, type WriteStream } from 'node:fs'
 import { copyFile, readFile, mkdir } from 'node:fs/promises'
-import { basename, join } from 'node:path'
-import type { AppConfig, DownloadEvent, DownloadJobId, HostInfo, LogEntry, OpResult, RunningVm, SetupEvent, StartResult, VmConfig, VmRuntimeEvent, VncInput } from '../shared/types'
+import { join } from 'node:path'
+import type { AppConfig, ComponentCheck, DownloadEvent, DownloadJobId, HostInfo, LogEntry, OpResult, RunningVm, SetupEvent, StartResult, UpdateStatus, VmConfig, VmRuntimeEvent, VncInput } from '../shared/types'
 import { Store, defaultVm, ensureCredentials } from './vms'
 import { QemuManager, accelArg, createDisk, createVhdx, detectQemu, effectiveFirmware, gatherHostInfo, inspectBootArch } from './qemu'
-import { DownloadManager, GUEST_TOOLS_EXE, type ResolveResult } from './downloads'
+import { DownloadManager, qemuBuildFromName, type ResolveResult } from './downloads'
+import { checkForUpdates, currentUpdateStatus, initUpdater, installUpdate } from './updater'
 import { buildUnattendedPackage } from './unattend'
 import { MOUNT_SCRIPT, MOUNT_SCRIPT_FILENAME, writeMountScript, GuestFileServer, writeInstallGuestToolsScript, INSTALL_GUEST_TOOLS_FILENAME, type SaveScriptResult, type GuestToolsPrepareResult } from './tools'
 import { VncBridge } from './vncBridge'
@@ -25,15 +26,6 @@ function formatSize(bytes: number): string {
   if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GB`
   if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(0)} MB`
   return `${bytes} B`
-}
-
-/** Rough human-readable duration for download ETAs (e.g. "9 min"). */
-function formatEta(seconds: number): string {
-  if (!Number.isFinite(seconds) || seconds < 0) return 'a moment'
-  if (seconds < 60) return `${Math.max(1, Math.round(seconds))} s`
-  const minutes = Math.round(seconds / 60)
-  if (minutes < 60) return `${minutes} min`
-  return `${Math.floor(minutes / 60)} h ${minutes % 60} min`
 }
 
 /** Returns a start failure, persisting the reason to the log so it can be
@@ -80,6 +72,9 @@ async function readLogHistory(): Promise<LogEntry[]> {
 
 
 let setupRunning = false
+/** VM the current one-click setup is installing, so its progress events can be
+ *  reported once Setup restarts the guest. */
+let setupVmId: string | null = null
 let lastSetup: SetupEvent = { phase: 'idle', message: '', progress: null, vmId: null }
 
 /** Publishes one step of the automatic setup flow to the renderer. */
@@ -103,41 +98,18 @@ async function currentIsoPath(cfg: AppConfig): Promise<string | null> {
   return null
 }
 
-/** Resolves and runs one download job, mirroring its progress into setup events so
- *  the automatic setup shows readable text (bytes, speed, ETA), not just a bar. */
-async function runDownloadJob(job: DownloadJobId): Promise<OpResult> {
+/** Resolves and runs one download job, mirroring its progress into setup events. */
+async function runDownloadJob(job: DownloadJobId, opts?: { forceInstall?: boolean }): Promise<OpResult> {
   const phase = job === 'qemu' ? 'qemu' : 'iso'
-  const title = job === 'qemu' ? 'QEMU for Windows' : 'Windows 11 ARM64 ISO'
-  let lastBytes = 0
-  let lastAt = Date.now()
   const onEvent = (ev: DownloadEvent): void => {
     if (ev.id !== job) return
     const total = ev.totalBytes ?? 0
-    const received = ev.receivedBytes ?? 0
-    let message = ev.message || `Working on ${title}…`
-    let detail: string | undefined
-    if (ev.phase === 'downloading' && total > 0) {
-      const now = Date.now()
-      const elapsed = (now - lastAt) / 1000
-      const speed = elapsed >= 0.75 ? (received - lastBytes) / elapsed : null
-      if (speed !== null && speed > 0) {
-        lastBytes = received
-        lastAt = now
-      }
-      message = `Downloading ${title}`
-      const parts = [`${formatSize(received)} of ${formatSize(total)}`, `${Math.min(100, Math.floor((received / total) * 100))}%`]
-      if (speed !== null && speed > 0) {
-        parts.push(`${formatSize(speed)}/s`, `${formatEta((total - received) / speed)} left`)
-      }
-      if (ev.destPath) parts.push(ev.destPath)
-      detail = parts.join(' · ')
-    } else if (ev.phase === 'installing') {
-      message = `Installing ${title}…`
-      detail = 'Windows asks for administrator rights; the installer runs silently.'
-    } else if (ev.message) {
-      detail = ev.destPath ? `${ev.message} → ${ev.destPath}` : ev.message
-    }
-    emitSetup({ phase, message, detail, progress: total > 0 ? Math.min(1, received / total) : null, vmId: null })
+    emitSetup({
+      phase,
+      message: ev.message || 'Downloading…',
+      progress: total > 0 ? Math.min(1, (ev.receivedBytes ?? 0) / total) : null,
+      vmId: null
+    })
   }
   downloads!.on('event', onEvent)
   try {
@@ -153,29 +125,23 @@ async function runDownloadJob(job: DownloadJobId): Promise<OpResult> {
         downloadPaths: { ...current.downloadPaths, [job]: dest }
       })
     }
-    return await downloads!.start(job)
+    const result = await downloads!.start(job, opts)
+    if (job === 'qemu' && result.ok) recordQemuBuild()
+    return result
   } finally {
     downloads!.off('event', onEvent)
   }
 }
 
-/** Downloads a job only when its file is missing or out of date (the driver ISO and
- *  guest tools are also fetched when a fresh copy is published). */
-async function ensureDownload(job: DownloadJobId, locale: string): Promise<StartResult> {
-  const title = job === 'virtio' ? 'the virtio-win drivers' : job === 'guest-tools' ? 'the QEMU guest tools' : job === 'win11' ? 'the Windows 11 ARM64 image' : 'QEMU'
-  emitSetup({ phase: 'tools', message: 'Checking ' + title + '…', progress: null, vmId: null })
-  const res = await downloads!.ensureCurrent(job, locale)
-  if (!res.ok) return { ok: false, message: res.message }
-  if (res.changed) {
-    const current = store!.loadConfig()
-    const probe = await downloads!.probe(job, locale)
-    if (probe.localPath) {
-      store!.saveConfig({ ...current, downloadPaths: { ...current.downloadPaths, [job]: probe.localPath } })
-    }
-  }
-  emitSetup({ phase: 'tools', message: title + ' is ready', detail: res.message, progress: null, vmId: null })
-  return { ok: true, message: res.message }
+/** Remembers which official QEMU build this PC has, so the next update check
+ *  can tell whether a newer installer has been published. */
+function recordQemuBuild(): void {
+  const info = downloads?.jobInfo('qemu')
+  const build = info ? qemuBuildFromName(info.fileName) : null
+  if (!build) return
+  store!.saveConfig({ ...store!.loadConfig(), qemuBuild: build })
 }
+
 /**
  * The one-click setup flow: make sure QEMU and a Windows 11 ARM64 image exist,
  * create (or reuse) an ARM64 VM with a virtual disk, and boot it straight into
@@ -187,31 +153,45 @@ async function runAutomaticSetup(): Promise<StartResult> {
   if (setupRunning) return { ok: false, message: 'Automatic setup is already running.' }
   if (!store || !manager || !downloads) return { ok: false, message: 'The app is still starting up.' }
   setupRunning = true
+  setupVmId = null
   try {
     let cfg = store.loadConfig()
     emitSetup({
       phase: 'checking',
-      message: 'Checking QEMU, the Windows 11 image and the VM library…',
-      detail: 'Anything already downloaded or created is reused, so this step is quick on a second run.',
+      message: 'Checking QEMU, the Windows 11 image, the guest tools and the VM library…',
       progress: null,
       vmId: null
     })
 
-    const locale = app.getLocale().toLowerCase() || 'en-us'
-
-    // 1. QEMU: compare the installed build with the one QEMU publishes today.
     let det = await detectQemu(cfg.qemuPath)
-    const qemuProbe = await downloads.probe('qemu', locale)
-    emitSetup({
-      phase: 'checking',
-      message: qemuProbe.status === 'outdated' ? 'A newer QEMU is available — updating it' : 'Checking QEMU for Windows…',
-      detail: qemuProbe.message,
-      progress: null,
-      vmId: null
-    })
-    if (qemuProbe.status !== 'current' || !det.qemuPath) {
+    let toolsCheck: ComponentCheck | null = null
+    if (det.qemuPath) {
+      // Everything is installed already: check it is current before reusing it.
+      const checks = await downloads.checkAll({
+        installed: true,
+        path: det.qemuPath,
+        version: det.qemuVersion,
+        build: cfg.qemuBuild
+      })
+      toolsCheck = checks.find((c) => c.id === 'guest-tools') ?? null
+      const qemuCheck = checks.find((c) => c.id === 'qemu')
+      if (qemuCheck?.state === 'outdated') {
+        emitSetup({
+          phase: 'qemu',
+          message: `A newer official QEMU build (${qemuCheck.latestVersion ?? 'new build'}) was found — updating it…`,
+          progress: null,
+          vmId: null
+        })
+        const res = await runDownloadJob('qemu', { forceInstall: true })
+        if (!res.ok) return setupFailed(`QEMU could not be updated: ${res.message}`)
+        cfg = store.loadConfig()
+        det = await detectQemu(cfg.qemuPath)
+        mainWindow?.webContents.send('host:changed')
+      }
+    }
+    if (!det.qemuPath) {
       emitSetup({ phase: 'qemu', message: 'Downloading and installing QEMU for Windows…', progress: null, vmId: null })
-      const res = qemuProbe.status === 'outdated' ? await ensureDownload('qemu', locale) : await runDownloadJob('qemu')
+      const res = await runDownloadJob('qemu')
       if (!res.ok) return setupFailed(res.message)
       cfg = store.loadConfig()
       det = await detectQemu(cfg.qemuPath)
@@ -221,26 +201,8 @@ async function runAutomaticSetup(): Promise<StartResult> {
       mainWindow?.webContents.send('host:changed')
     }
 
-    // 2. Windows image: a file that is smaller than the offered one is a
-    // partial or superseded download and cannot install Windows unattended.
     emitSetup({ phase: 'iso', message: 'Looking for the Windows 11 ARM64 image…', progress: null, vmId: null })
     let iso = await currentIsoPath(cfg)
-    if (iso) {
-      const isoProbe = await downloads.probe('win11', locale)
-      if (isoProbe.status === 'outdated') {
-        emitSetup({
-          phase: 'iso',
-          message: 'The Windows 11 image on disk is out of date — downloading it again',
-          detail: isoProbe.message,
-          progress: null,
-          vmId: null
-        })
-        const res = await ensureDownload('win11', locale)
-        if (!res.ok) return setupFailed(res.message)
-        cfg = store.loadConfig()
-        iso = await currentIsoPath(cfg)
-      }
-    }
     if (!iso) {
       emitSetup({ phase: 'iso', message: 'Downloading the Windows 11 ARM64 ISO (several GB, this takes a while)…', progress: null, vmId: null })
       const res = await runDownloadJob('win11')
@@ -249,13 +211,6 @@ async function runAutomaticSetup(): Promise<StartResult> {
       iso = await currentIsoPath(cfg)
       if (!iso) return setupFailed('The ISO download finished, but no bootable Windows 11 ARM64 image was found. Download it again from the Downloads screen.')
     }
-    emitSetup({
-      phase: 'iso',
-      message: 'Found the Windows 11 ARM64 image',
-      detail: `${basename(iso)} · ${formatSize(statSync(iso).size)} · ${iso}`,
-      progress: null,
-      vmId: null
-    })
     const arch = await inspectBootArch(iso)
     if (arch === 'x64') {
       return setupFailed(`The image at ${iso} is the x64 build. An ARM64 Windows 11 image is required.`)
@@ -264,61 +219,103 @@ async function runAutomaticSetup(): Promise<StartResult> {
       return setupFailed(`The image at ${iso} does not contain an ARM64 UEFI bootloader. It may be incomplete - re-download it from the Downloads screen.`)
     }
 
-    // 3. Drivers and guest tools: the unattended install needs both on the
-    // answer ISO so Windows comes up with its virtio drivers and the QEMU
-    // guest agent already installed - nothing left for the user to do.
-    emitSetup({ phase: 'tools', message: 'Checking the virtio drivers and QEMU guest tools…', progress: null, vmId: null })
-    const drivers = await ensureDownload('virtio', locale)
-    if (!drivers.ok) return setupFailed(drivers.message)
-    const toolsJob = await ensureDownload('guest-tools', locale)
-    if (!toolsJob.ok) return setupFailed(toolsJob.message)
-    const guestToolsReady = existsSync(join(downloads.downloadsDir(), GUEST_TOOLS_EXE))
-    emitSetup({
-      phase: 'tools',
-      message: guestToolsReady ? 'Drivers and guest tools are ready for the first logon' : 'Drivers are ready, the guest tools will be added later',
-      detail: guestToolsReady
-        ? GUEST_TOOLS_EXE + ' is installed silently as SYSTEM right after Windows finishes Setup.'
-        : 'The guest tools installer could not be downloaded; the VM still installs and the tools can be added from the Downloads screen.',
-      progress: null,
-      vmId: null
-    })
-
     emitSetup({ phase: 'vm', message: 'Preparing the virtual machine…', progress: null, vmId: null })
     let vm = store.listVms().find((v) => v.os === 'windows11-arm64' && v.diskCreated && existsSync(v.diskPath)) ?? null
-    let createdVm = false
     if (!vm) {
-      createdVm = true
       const fresh = ensureCredentials(defaultVm(cfg, 'Windows 11 ARM64', 'windows11-arm64'))
-      vm = { ...fresh, isoPath: iso, display: 'vnc' }
+      vm = { ...fresh, isoPath: iso, display: 'vnc', unattended: true }
       const disk = await createDisk(det.qemuImgPath, vm.diskPath, vm.diskSizeGb)
       if (!disk.ok) return setupFailed(disk.message)
       vm = { ...vm, diskCreated: true }
       store.saveVm(vm)
     } else {
-      // Reuse the existing VM, but make sure it can boot the new image and is
-      // embedded in the app window.
-      const patched: VmConfig = { ...vm, isoPath: vm.isoPath ?? iso, display: 'vnc' }
-      if (patched.isoPath !== vm.isoPath || patched.display !== vm.display) store.saveVm(patched)
+      // Reuse the existing VM, but make sure it can boot the image, runs the
+      // unattended install (answer file + guest tools) and is embedded.
+      const patched: VmConfig = {
+        ...vm,
+        isoPath: vm.isoPath ?? iso,
+        display: 'vnc',
+        unattended: vm.os === 'windows11-arm64' ? true : vm.unattended
+      }
+      if (
+        patched.isoPath !== vm.isoPath ||
+        patched.display !== vm.display ||
+        patched.unattended !== vm.unattended
+      ) {
+        store.saveVm(patched)
+      }
       vm = patched
     }
 
-    emitSetup({
-      phase: 'vm',
-      message: createdVm ? 'Created the virtual machine and its disk' : 'Reusing the existing Windows 11 ARM64 VM',
-      detail: `${vm.name} · ${vm.diskSizeGb} GB disk · ${vm.diskPath}`,
-      progress: null,
-      vmId: vm.id
-    })
-    emitSetup({
-      phase: 'starting',
-      message: 'Starting Windows Setup…',
-      detail: `${vm.name} boots the unattended installer; QEMU prints its output on the Console screen.`,
-      progress: null,
-      vmId: vm.id
-    })
-    const started = await startVmById(vm.id)
+    if (vm.installed) {
+      emitSetup({ phase: 'starting', message: 'Windows is already installed — starting the VM…', progress: null, vmId: vm.id })
+      const started = manager.isRunning(vm.id)
+        ? ({ ok: true, message: 'The VM is already running.' } as StartResult)
+        : await startVmById(vm.id)
+      if (!started.ok) return setupFailed(started.message)
+      emitSetup({
+        phase: 'done',
+        message: `Windows is starting. Sign in as ${vm.unattendUser} with the password shown in Virtual Machines.`,
+        progress: null,
+        vmId: vm.id
+      })
+      return { ok: true, message: 'Windows is starting.' }
+    }
+
+    // The unattended install runs the guest tools (virtio drivers + QEMU guest
+    // agent) from the answer ISO at first logon, so the installer has to be on
+    // disk before the VM is built and started.
+    emitSetup({ phase: 'tools', message: 'Preparing the guest tools and drivers…', progress: null, vmId: null })
+    let toolsNote = ''
+    if (!downloads.downloadedGuestTools() || toolsCheck?.state === 'outdated') {
+      emitSetup({
+        phase: 'tools',
+        message: 'Downloading the QEMU guest tools (virtio drivers + guest agent)…',
+        progress: null,
+        vmId: null
+      })
+      const res = await runDownloadJob('guest-tools')
+      if (!res.ok) {
+        toolsNote =
+          ' The guest tools could not be downloaded, so Windows starts without them — install them later from the Downloads screen.'
+      }
+    }
+
+    // A virtio disk is invisible to Setup without its driver ISO. Make sure it
+    // is present (and inject its drivers into the answer file); if that fails,
+    // fall back to the USB interface so the install can still complete.
+    const needsVirtio = vm.diskInterface === 'virtio' || (vm.vhdxPath !== null && vm.vhdxInterface === 'virtio')
+    if (needsVirtio && !downloads.downloadedVirtioIso()) {
+      emitSetup({
+        phase: 'tools',
+        message: 'Downloading the virtio-win drivers ISO (needed for the virtio disk)…',
+        progress: null,
+        vmId: null
+      })
+      const res = await runDownloadJob('virtio')
+      if (!res.ok) {
+        store.updateVm(vm.id, { diskInterface: 'usb' })
+        vm = { ...vm, diskInterface: 'usb' }
+        toolsNote +=
+          ' The virtio driver ISO could not be downloaded, so the VM uses the USB disk interface — install the drivers later from Downloads.'
+      }
+    }
+
+    emitSetup({ phase: 'starting', message: 'Starting Windows Setup…', progress: null, vmId: vm.id })
+    const started = manager.isRunning(vm.id)
+      ? ({ ok: true, message: 'The VM is already running.' } as StartResult)
+      : await startVmById(vm.id)
     if (!started.ok) return setupFailed(started.message)
-    emitSetup({ phase: 'done', message: 'Windows Setup is running. It installs itself - watch it in the VM Viewer.', progress: null, vmId: vm.id })
+    setupVmId = vm.id
+    emitSetup({
+      phase: 'done',
+      message:
+        'Windows Setup is running on its own. Keep the app open: after the first restart the VM boots from its disk, ' +
+        'installs the guest tools and drivers at first logon and reboots once into a ready desktop.' +
+        toolsNote,
+      progress: null,
+      vmId: vm.id
+    })
     return { ok: true, message: 'Windows Setup is running.' }
   } catch (e) {
     return setupFailed(e instanceof Error ? e.message : String(e))
@@ -363,18 +360,20 @@ async function startVmById(id: string): Promise<StartResult> {
       return fail(`The attached ISO (${label}) is not a bootable Windows 11 ARM64 image: it contains no ARM64 UEFI bootloader (bootaa64.efi). It is probably an incomplete download. Re-download the Windows 11 ARM64 ISO from the Downloads screen and attach that file.`)
     }
   }
+  // Attach the virtio-win drivers ISO (if present) so Setup can load the virtio
+  // storage/network drivers, and inject those driver paths into the answer file.
+  const driversIso = downloads!.downloadedVirtioIso()
   let unattendIso: string | null = null
   if (vm.unattended && isoPath) {
     try {
-      unattendIso = buildUnattendedPackage(vm, downloads!.downloadsDir(), app.getPath('userData')).isoPath
+      unattendIso = buildUnattendedPackage(vm, downloads!.downloadsDir(), app.getPath('userData'), {
+        virtioDrivers: Boolean(driversIso)
+      }).isoPath
     } catch (e) {
       // Never block the VM from booting because the ISO build failed.
       console.error('unattended ISO build failed:', e)
     }
   }
-  // Attach the virtio-win drivers ISO (if present) so the installer can load
-  // the virtio storage/network drivers during setup, as the recipe requires.
-  const driversIso = downloads!.downloadedVirtioIso()
   return manager!.start(vm, det.qemuPath, effectiveFirmware(det, vm), store!.varsPath(vm), accelArg(vm), isoPath, unattendIso, driversIso)
 }
 
@@ -472,6 +471,23 @@ function registerIpc(): void {
     vncBridge.input(input)
   })
 
+  // Compares installed components with what upstream currently offers.
+  ipcMain.handle('downloads:checkUpdates', async (): Promise<ComponentCheck[]> => {
+    const cfg = store!.loadConfig()
+    const det = await detectQemu(cfg.qemuPath)
+    return downloads!.checkAll({
+      installed: det.qemuPath !== null,
+      path: det.qemuPath,
+      version: det.qemuVersion,
+      build: cfg.qemuBuild
+    })
+  })
+
+  // In-app auto-updater.
+  ipcMain.handle('update:status', (): UpdateStatus => currentUpdateStatus())
+  ipcMain.handle('update:check', (): Promise<UpdateStatus> => checkForUpdates())
+  ipcMain.handle('update:install', (): void => installUpdate())
+
   // Downloads / external links.
   ipcMain.handle('downloads:dir', (): string => downloads!.downloadsDir())
   ipcMain.handle('downloads:status', (): Record<DownloadJobId, DownloadEvent> => {
@@ -495,7 +511,11 @@ function registerIpc(): void {
     }
     return res
   })
-  ipcMain.handle('downloads:start', (_e, id: DownloadJobId): Promise<StartResult> => downloads!.start(id))
+  ipcMain.handle('downloads:start', async (_e, id: DownloadJobId, forceInstall?: boolean): Promise<StartResult> => {
+    const res = await downloads!.start(id, { forceInstall: forceInstall === true })
+    if (id === 'qemu' && res.ok) recordQemuBuild()
+    return res
+  })
   ipcMain.handle('downloads:cancel', (_e, id: DownloadJobId): void => downloads!.cancel(id))
   ipcMain.handle('downloads:openDir', async (): Promise<void> => {
     await mkdir(downloads!.downloadsDir(), { recursive: true })
@@ -615,13 +635,6 @@ function registerIpc(): void {
     return mainWindow.isMaximized()
   })
   ipcMain.handle('win:isMaximized', () => mainWindow?.isMaximized() ?? false)
-  ipcMain.handle('win:isFullScreen', () => mainWindow?.isFullScreen() ?? false)
-  ipcMain.handle('win:setFullScreen', (_e, value: boolean): boolean => {
-    if (!mainWindow) return false
-    mainWindow.setFullScreen(value)
-    mainWindow.webContents.send('win:fullScreen', mainWindow.isFullScreen())
-    return mainWindow.isFullScreen()
-  })
   ipcMain.handle('win:close', () => mainWindow?.close())
 }
 
@@ -679,7 +692,19 @@ app.whenReady().then(() => {
     if (ev.type === 'stopped' || ev.type === 'error') vncBridge.close(ev.vmId)
     // Windows Setup restarted after applying the image: remember that this VM
     // must boot from its disk from now on, instead of the install ISO.
-    if (ev.type === 'installed') store!.updateVm(ev.vmId, { installed: true })
+    if (ev.type === 'installed') {
+      store!.updateVm(ev.vmId, { installed: true })
+      if (setupVmId === ev.vmId) {
+        setupVmId = null
+        emitSetup({
+          phase: 'done',
+          message:
+            'Windows is installed. The guest tools and drivers install themselves at first logon; the VM reboots once into a ready desktop.',
+          progress: null,
+          vmId: ev.vmId
+        })
+      }
+    }
     if (ev.type === 'log') {
       ensureLogStream()
       logStream?.write(`[${ev.timestamp ?? new Date().toISOString()}] ${ev.level ?? 'info'}: ${ev.message}\n`)
@@ -687,6 +712,7 @@ app.whenReady().then(() => {
   })
   registerIpc()
   createWindow()
+  initUpdater((s) => mainWindow?.webContents.send('update:event', s))
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()

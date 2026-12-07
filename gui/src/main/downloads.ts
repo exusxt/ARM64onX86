@@ -15,8 +15,8 @@ import { spawn } from 'node:child_process'
 import http from 'node:http'
 import https from 'node:https'
 import { basename, join } from 'node:path'
-import type { DownloadEvent, DownloadInfo, DownloadJobId, DownloadPhase, OpResult } from '../shared/types'
-import { getAnubisCookie, headUrl } from './anubis'
+import type { ComponentCheck, DownloadEvent, DownloadInfo, DownloadJobId, DownloadPhase, OpResult } from '../shared/types'
+import { getAnubisSession, headUrl } from './anubis'
 import { inspectBootArch } from './qemu'
 
 const QEMU_LISTING = 'https://qemu.weilnetz.de/w64/'
@@ -330,6 +330,29 @@ const JOB_TITLES: Record<DownloadJobId, string> = {
   'guest-tools': 'QEMU guest tools'
 }
 
+/** What the app knows about the host's QEMU install, for update checks. */
+export interface QemuFacts {
+  installed: boolean
+  path: string | null
+  version: string | null
+  /** Build date (YYYYMMDD) recorded when the app last installed QEMU. */
+  build: string | null
+}
+
+/** Build date (YYYYMMDD) encoded in the official installer's file name. */
+export function qemuBuildFromName(name: string): string | null {
+  return /qemu-w64-setup-(\d{8})\.exe/i.exec(name)?.[1] ?? null
+}
+
+/** YYYYMMDD of a file's modification time (QEMU build dates are UTC). */
+function fileBuildDate(path: string): string | null {
+  try {
+    return new Date(statSync(path).mtimeMs).toISOString().slice(0, 10).replace(/-/g, '')
+  } catch {
+    return null
+  }
+}
+
 /**
  * Resolves download links, streams files to the app's downloads folder with
  * progress, resumes interrupted downloads when the server supports ranges,
@@ -414,6 +437,194 @@ export class DownloadManager extends EventEmitter {
     return this.scanExisting('virtio')
   }
 
+  /** Path to the downloaded guest-tools installer, if present. */
+  downloadedGuestTools(): string | null {
+    return this.scanExisting('guest-tools')
+  }
+
+  /** The resolved download info for a job (null before the first resolve). */
+  jobInfo(id: DownloadJobId): DownloadInfo | null {
+    return this.jobs[id].info
+  }
+
+  /**
+   * Compares every downloadable component with what is installed or on disk:
+   * the newest official QEMU build against the installed one, and each
+   * fedorapeople file's current size against the local copy. A network failure
+   * is reported per component instead of failing the whole check.
+   */
+  async checkAll(qemu: QemuFacts): Promise<ComponentCheck[]> {
+    const [qemuCheck, win11, virtio, guestTools] = await Promise.all([
+      this.checkQemu(qemu),
+      this.checkWin11(),
+      this.checkFedora('virtio'),
+      this.checkFedora('guest-tools')
+    ])
+    return [qemuCheck, win11, virtio, guestTools]
+  }
+
+  private async checkQemu(facts: QemuFacts): Promise<ComponentCheck> {
+    const base = { id: 'qemu' as const, title: JOB_TITLES.qemu }
+    try {
+      const latest = await resolveQemuInstaller()
+      const latestBuild = qemuBuildFromName(latest.fileName)
+      const localInstaller = this.scanExisting('qemu')
+      const installerBuild = localInstaller ? qemuBuildFromName(basename(localInstaller)) : null
+      const installedBuild =
+        facts.build ?? installerBuild ?? (facts.path ? fileBuildDate(facts.path) : null)
+      const latestVersion = latestBuild ? `build ${latestBuild}` : latest.fileName
+      if (!facts.installed) {
+        return {
+          ...base,
+          state: 'missing',
+          localVersion: installerBuild ? `build ${installerBuild}` : null,
+          latestVersion,
+          sizeBytes: latest.sizeBytes,
+          message:
+            installerBuild && (!latestBuild || installerBuild >= latestBuild)
+              ? `The newest installer${latest.sizeBytes ? ` (${formatBytes(latest.sizeBytes)})` : ''} is already downloaded — click Install.`
+              : 'QEMU is not installed.'
+        }
+      }
+      if (latestBuild && installedBuild) {
+        const localVersion = `build ${installedBuild}`
+        if (installedBuild < latestBuild) {
+          return {
+            ...base,
+            state: 'outdated',
+            localVersion,
+            latestVersion,
+            sizeBytes: latest.sizeBytes,
+            message: `A newer official QEMU build (${latestBuild}) is available.`
+          }
+        }
+        return {
+          ...base,
+          state: 'current',
+          localVersion,
+          latestVersion,
+          sizeBytes: latest.sizeBytes,
+          message: `QEMU${facts.version ? ` ${facts.version}` : ''} is up to date.`
+        }
+      }
+      return {
+        ...base,
+        state: 'unknown',
+        localVersion: facts.version,
+        latestVersion,
+        sizeBytes: latest.sizeBytes,
+        message: 'QEMU is installed, but its build date could not be determined. Reinstall it to update.'
+      }
+    } catch (e) {
+      return {
+        ...base,
+        state: 'unknown',
+        localVersion: facts.version,
+        latestVersion: null,
+        sizeBytes: null,
+        message: `Could not check for a newer QEMU build: ${e instanceof Error ? e.message : String(e)}`
+      }
+    }
+  }
+
+  private async checkWin11(): Promise<ComponentCheck> {
+    const base = {
+      id: 'win11' as const,
+      title: JOB_TITLES.win11,
+      latestVersion: null as string | null,
+      sizeBytes: null as number | null
+    }
+    const local = this.scanExisting('win11')
+    if (!local) {
+      return {
+        ...base,
+        state: 'missing',
+        localVersion: null,
+        message: 'Not downloaded yet. The Windows 11 ARM64 image is required to install Windows.'
+      }
+    }
+    const size = existingSize(local)
+    // Deliberately no full ISO scan here: inspectBootArch reads the whole image
+    // (several GB) and would stall the UI. A Windows 11 ARM64 ISO is well over
+    // 2 GB, so a smaller file is an interrupted download. The real boot-loader
+    // check runs in startVmById, right before QEMU is given the image.
+    if (size < 2 * 1024 ** 3) {
+      return {
+        ...base,
+        state: 'outdated',
+        localVersion: formatBytes(size),
+        sizeBytes: size,
+        message: 'The image on disk is incomplete (it is far smaller than a Windows ISO) — download it again.'
+      }
+    }
+    return {
+      ...base,
+      state: 'current',
+      localVersion: formatBytes(size),
+      sizeBytes: size,
+      message: `The Windows image is on disk (${formatBytes(size)}). Its ARM64 boot loader is verified when the VM starts.`
+    }
+  }
+
+  private async checkFedora(id: 'virtio' | 'guest-tools'): Promise<ComponentCheck> {
+    const base = { id, title: JOB_TITLES[id] }
+    const local = this.scanExisting(id)
+    const localSize = local ? existingSize(local) : 0
+    const url = id === 'guest-tools' ? GUEST_TOOLS : VIRTIO_WIN_ISO
+    let remote: number | null = null
+    let problem = ''
+    try {
+      const session = await getAnubisSession(url)
+      if (session.protectedByGate && !session.cookie) {
+        problem = 'the anti-bot gate refused the request'
+      } else {
+        remote = session.sizeBytes ?? (session.cookie ? await headUrl(url, session.cookie) : null)
+      }
+    } catch (e) {
+      problem = e instanceof Error ? e.message : String(e)
+    }
+    if (!local) {
+      return {
+        ...base,
+        state: 'missing',
+        localVersion: null,
+        latestVersion: remote ? formatBytes(remote) : null,
+        sizeBytes: remote,
+        message: remote ? `Not downloaded (${formatBytes(remote)}).` : 'Not downloaded.'
+      }
+    }
+    if (remote && remote !== localSize) {
+      return {
+        ...base,
+        state: 'outdated',
+        localVersion: formatBytes(localSize),
+        latestVersion: formatBytes(remote),
+        sizeBytes: remote,
+        message: `A newer file is available (${formatBytes(remote)}; the copy on disk is ${formatBytes(localSize)}).`
+      }
+    }
+    if (remote) {
+      return {
+        ...base,
+        state: 'current',
+        localVersion: formatBytes(localSize),
+        latestVersion: formatBytes(remote),
+        sizeBytes: remote,
+        message: 'Up to date.'
+      }
+    }
+    return {
+      ...base,
+      state: 'unknown',
+      localVersion: formatBytes(localSize),
+      latestVersion: null,
+      sizeBytes: localSize,
+      message: problem
+        ? `Downloaded, but the update check failed: ${problem}`
+        : 'Downloaded; the server does not report its size, so it cannot be compared.'
+    }
+  }
+
   private fileUsable(p: string): boolean {
     try {
       return statSync(p).size > 0
@@ -490,10 +701,12 @@ export class DownloadManager extends EventEmitter {
       } else {
         const url = id === 'guest-tools' ? GUEST_TOOLS : VIRTIO_WIN_ISO
         remoteName = id === 'guest-tools' ? GUEST_TOOLS_EXE : 'virtio-win.iso'
-        const cookie = await getAnubisCookie(url)
-        if (cookie) {
-          this.anubis.set(id, cookie)
-          remoteSize = await headUrl(url, cookie)
+        const session = await getAnubisSession(url)
+        if (session.cookie) {
+          this.anubis.set(id, session.cookie)
+          remoteSize = session.sizeBytes ?? (await headUrl(url, session.cookie))
+        } else if (!session.protectedByGate) {
+          remoteSize = session.sizeBytes
         }
       }
     } catch {
@@ -580,25 +793,35 @@ export class DownloadManager extends EventEmitter {
         fileName = r.fileName
         sizeBytes = await headContentLength(url)
       } else {
-        // virtio-win lives on fedorapeople.org, which now sits behind an
-        // Anubis proof-of-work gate; earn a session cookie before streaming.
+        // virtio-win lives on fedorapeople.org, which sits behind an Anubis
+        // proof-of-work gate; earn a session cookie before streaming. When the
+        // gate is gone, download directly instead of refusing to start.
         url = id === 'guest-tools' ? GUEST_TOOLS : VIRTIO_WIN_ISO
         fileName = id === 'guest-tools' ? GUEST_TOOLS_EXE : 'virtio-win.iso'
         this.anubis.delete(id)
-        const cookie = await getAnubisCookie(url)
-        if (cookie) {
-          this.anubis.set(id, cookie)
-          sizeBytes = await headUrl(url, cookie)
+        const session = await getAnubisSession(url)
+        if (session.cookie) this.anubis.set(id, session.cookie)
+        if (session.protectedByGate && !session.cookie) {
+          throw new Error(
+            'fedorapeople.org refused automated access (bot protection). Please download this file manually in a browser and point the VM at it.'
+          )
         }
-      }
-      if ((id === 'virtio' || id === 'guest-tools') && !this.anubis.has(id)) {
-        throw new Error(
-          'fedorapeople.org refused automated access (bot protection). Please download this file manually in a browser and point the VM at it.'
-        )
+        sizeBytes = session.sizeBytes ?? (session.cookie ? await headUrl(url, session.cookie) : null)
       }
       const info: DownloadInfo = { id, title: job.title, fileName, url, sizeBytes, destPath: join(this.dir, fileName) }
       job.info = info
-      const have = existingSize(info.destPath)
+      let have = existingSize(info.destPath)
+      // Surface the real size right away so the card shows "Download (1.2 GB)"
+      // (and a progress bar) instead of "0 B" while the file is still missing.
+      job.received = have
+      job.total = info.sizeBytes ?? have
+      if (id !== 'win11' && info.sizeBytes && have > 0 && have !== info.sizeBytes) {
+        // A different (newer) file is offered under the same name. Appending to
+        // the old copy would corrupt it, so start the new download cleanly.
+        rmSync(info.destPath, { force: true })
+        have = 0
+        job.received = 0
+      }
       if (id === 'win11' && have > 0 && (await inspectBootArch(info.destPath)) !== 'arm64') {
         // A leftover partial/corrupt download would never boot and resuming it
         // would corrupt the re-download, so drop it and start fresh.
@@ -637,8 +860,12 @@ export class DownloadManager extends EventEmitter {
     }
   }
 
-  /** Streams the resolved file and, for QEMU, installs it afterwards. */
-  async start(id: DownloadJobId): Promise<OpResult> {
+  /**
+   * Streams the resolved file and, for QEMU, installs it afterwards.
+   * `forceInstall` runs the QEMU installer even when a QEMU is already
+   * installed — the update path for a newer official build.
+   */
+  async start(id: DownloadJobId, opts?: { forceInstall?: boolean }): Promise<OpResult> {
     const job = this.jobs[id]
     if (!job.info) return { ok: false, message: 'Resolve the download link first.' }
     if (job.phase === 'downloading' || job.phase === 'installing') return { ok: false, message: 'Already running.' }
@@ -663,7 +890,7 @@ export class DownloadManager extends EventEmitter {
           this.emitJob(job, res.message)
           return res
         }
-      } else if (await this.isQemuInstalled()) {
+      } else if (!opts?.forceInstall && (await this.isQemuInstalled())) {
         job.phase = 'done'
         job.received = job.total = job.info.sizeBytes ?? 0
         this.emitJob(job, 'QEMU is already installed.')

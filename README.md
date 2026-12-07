@@ -1,7 +1,5 @@
 # ARM64onX86
 
-[![CI](https://github.com/exusxt/ARM64onX86/actions/workflows/ci.yml/badge.svg)](https://github.com/exusxt/ARM64onX86/actions/workflows/ci.yml)
-
 Run **Windows 11 on ARM64** virtual machines on **x86 / x64 Windows PCs**, using
 QEMU's full-system emulation. ARM64onX86 is a small desktop app that handles
 the awkward parts for you:
@@ -47,9 +45,14 @@ What is still missing is tracked in [docs/REMAINING.md](docs/REMAINING.md).
 3. When Setup restarts after applying the image, the app switches the machine to
    boot from its virtual disk and records that VM as *installed*, so later boots
    go straight to Windows.
-   - At first logon the **QEMU guest tools** install themselves silently (drivers,
-     the `QEMU-GA` agent and the SPICE agent), then the VM reboots once into a
-     ready desktop. Sign in with the account shown in the app.
+   - Automatic setup downloads the **QEMU guest tools** beforehand and embeds
+     them in the answer-file ISO, so at first logon the drivers, the `QEMU-GA`
+     agent and the SPICE agent install themselves silently. The VM reboots once
+     into a ready desktop. Sign in with the account shown in the app — nothing
+     has to be installed by hand.
+   - Before reusing an existing install, setup checks the installed QEMU build
+     and the downloaded tools against what upstream publishes and updates them
+     if they are out of date.
 
 The same steps still work one at a time from **Downloads** and **Virtual Machines →
 New VM** if you prefer to drive them yourself. New VMs use the **USB** disk
@@ -68,6 +71,9 @@ paints it on a canvas in the **Viewer** screen.
 - Mouse buttons are translated from browser values to RFB values, and the
   framebuffer is BGRA→RGBA converted before it is drawn.
 - If the guest changes resolution, the canvas resizes with it.
+- **Fullscreen**: the *Fullscreen* button in the console header fills the screen
+  with the guest. Press **Esc** or the on-screen *Exit fullscreen* button to
+  come back; pointer input stays aligned with the guest in fullscreen.
 - Closing the Viewer does not stop the VM; the console reconnects when reopened.
 
 Choose another display mode (GTK/SDL) in the VM settings to get a separate QEMU
@@ -138,7 +144,19 @@ the download falls back to a clear "download manually" message instead of writin
 the challenge page into the file.
 
 All downloads stream into `%APPDATA%\ARM64onX86\downloads\` with progress and
-resume support.
+resume support. Opening the screen checks every component against what upstream
+publishes now — the installed QEMU build against the newest official installer,
+and the virtio/guest-tools file sizes against the server — and marks anything
+out of date instead of silently keeping stale tools.
+
+## Keeping the app up to date
+
+Installed builds update themselves: on launch (and every four hours) the app
+checks **GitHub Releases**, downloads a newer version in the background and
+offers to restart into it. **Settings → App updates** shows the status and has a
+*Check now* button. VMs, downloads and settings live in `%APPDATA%` and are kept
+across updates. The portable `.exe` does not self-update; use the Setup
+installer for automatic updates.
 
 ## Settings
 
@@ -198,30 +216,6 @@ npm run dist:win    # package an installer with electron-builder
 > Electron's postinstall scripts were not run. Run the scripts manually with
 > `node node_modules/electron/install.js` (see above); esbuild's binary is
 > resolved automatically by Vite on first build.
-
-## CI and releases
-
-`.github/workflows/ci.yml` runs on every push to `main` and on every pull
-request: `npm ci`, `npm run typecheck`, `npm run build`, and — for `main` —
-an `electron-builder` packaging pass. Build output and the installer are kept
-as workflow artifacts (7 and 14 days).
-
-`.github/workflows/release.yml` turns a tag into a published release:
-
-1. Bump `version` in `gui/package.json` and commit it.
-2. Tag and push: `git tag v0.2.0` then `git push origin v0.2.0`.
-3. The workflow refuses to build when the tag and `gui/package.json` disagree,
-   packages the NSIS installer and the portable `.exe`, writes `SHA256SUMS.txt`
-   and creates (or updates) the GitHub release with downloads, requirements and
-   the generated changelog in its notes.
-
-Run the workflow manually with the tag (`gh workflow run release.yml -f
-tag=v0.1.0`) to rebuild an existing release; add `-f draft=true` to produce a
-draft for review instead, and publish it later with `gh release edit v0.1.0
---draft=false`.
-
-The installers are unsigned, so Windows SmartScreen warns on first launch until
-a code-signing certificate is added.
 
 ## Troubleshooting
 

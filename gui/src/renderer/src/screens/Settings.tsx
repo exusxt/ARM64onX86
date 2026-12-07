@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactElement } from 'react'
-import { FolderOpen, Save } from 'lucide-react'
-import type { AppConfig } from '../../../shared/types'
-import { Card, Pill, Spinner } from '../components/Ui'
+import { Download, FolderOpen, RefreshCw, Save } from 'lucide-react'
+import type { AppConfig, UpdateStatus } from '../../../shared/types'
+import { Card, Pill, ProgressBar, Spinner } from '../components/Ui'
 import { useApp } from '../state'
 
 export default function SettingsScreen(): ReactElement {
@@ -10,6 +10,8 @@ export default function SettingsScreen(): ReactElement {
   const [defaultVmDir, setDefaultVmDir] = useState('')
   const [busy, setBusy] = useState(false)
   const [loaded, setLoaded] = useState(false)
+  const [update, setUpdate] = useState<UpdateStatus | null>(null)
+  const [checkingUpdate, setCheckingUpdate] = useState(false)
 
   useEffect(() => {
     if (config) {
@@ -19,13 +21,28 @@ export default function SettingsScreen(): ReactElement {
     }
   }, [config])
 
+  useEffect(() => {
+    void window.api.updateStatus().then(setUpdate)
+    return window.api.onUpdateEvent(setUpdate)
+  }, [])
+
+  async function checkUpdates(): Promise<void> {
+    setCheckingUpdate(true)
+    try {
+      setUpdate(await window.api.updateCheck())
+    } finally {
+      setCheckingUpdate(false)
+    }
+  }
+
   async function save(): Promise<void> {
     const next: AppConfig = {
       qemuPath: qemuPath?.trim() || null,
       defaultVmDir: defaultVmDir.trim() || (config?.defaultVmDir ?? ''),
       qemuAutoDetected: true,
       win11IsoPath: config?.win11IsoPath ?? null,
-      downloadPaths: config?.downloadPaths ?? {}
+      downloadPaths: config?.downloadPaths ?? {},
+      qemuBuild: config?.qemuBuild ?? null
     }
     setBusy(true)
     try {
@@ -102,6 +119,52 @@ export default function SettingsScreen(): ReactElement {
               <FolderOpen size={15} /> Browse
             </button>
           </div>
+        </div>
+      </Card>
+
+      <Card
+        title="App updates"
+        action={
+          <button className="btn-secondary" disabled={checkingUpdate || update?.phase === 'downloading'} onClick={() => void checkUpdates()}>
+            {checkingUpdate || update?.phase === 'checking' ? <Spinner size={14} /> : <RefreshCw size={15} />} Check now
+          </button>
+        }
+      >
+        <div className="space-y-3 text-sm">
+          <div className="flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5" style={{ borderColor: 'var(--a64-border)', background: 'var(--a64-panel2)' }}>
+            <span style={{ color: 'var(--a64-muted)' }}>Installed version</span>
+            <Pill kind="accent">v{update?.currentVersion ?? '—'}</Pill>
+          </div>
+          {update?.phase === 'downloading' && (
+            <div>
+              <ProgressBar received={update.progress ?? 0} total={1} />
+              <p className="mt-1 text-xs" style={{ color: 'var(--a64-muted)' }}>{update.message}</p>
+            </div>
+          )}
+          {update?.message && update.phase !== 'downloading' && (
+            <p
+              className="text-xs"
+              style={{
+                color:
+                  update.phase === 'error'
+                    ? 'var(--a64-bad)'
+                    : update.phase === 'downloaded'
+                      ? 'var(--a64-good)'
+                      : 'var(--a64-muted)'
+              }}
+            >
+              {update.message}
+            </p>
+          )}
+          {update?.phase === 'downloaded' && (
+            <button className="btn-primary" onClick={() => void window.api.updateInstall()}>
+              <Download size={15} /> Restart and install {update.version ?? 'update'}
+            </button>
+          )}
+          <p className="text-xs leading-relaxed" style={{ color: 'var(--a64-muted)' }}>
+            New versions are downloaded in the background and installed when you restart. Your VMs, downloads and
+            settings are kept.
+          </p>
         </div>
       </Card>
 

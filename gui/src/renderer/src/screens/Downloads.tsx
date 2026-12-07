@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type ReactElement } from 'react'
 import { Download, FolderOpen, Globe, HardDrive, PackageCheck, RotateCw, TerminalSquare, X } from 'lucide-react'
-import type { DownloadEvent, DownloadJobId } from '../../../shared/types'
+import type { ComponentCheck, DownloadEvent, DownloadJobId } from '../../../shared/types'
 import { Card, Modal, Pill, ProgressBar, Spinner } from '../components/Ui'
 import { useApp } from '../state'
 
@@ -56,7 +56,29 @@ function fmt(bytes: number): string {
   return `${(bytes / 2 ** (10 * i)).toFixed(i === 0 ? 0 : 1)} ${units[i]}`
 }
 
-function JobCard({ job }: { job: (typeof JOBS)[number] }): ReactElement {
+const CHECK_LABEL: Record<ComponentCheck['state'], string> = {
+  current: 'up to date',
+  outdated: 'update available',
+  missing: 'not downloaded',
+  unknown: 'version unknown'
+}
+
+const CHECK_KIND: Record<ComponentCheck['state'], 'good' | 'warn' | 'muted'> = {
+  current: 'good',
+  outdated: 'warn',
+  missing: 'muted',
+  unknown: 'muted'
+}
+
+function JobCard({
+  job,
+  check,
+  onChanged
+}: {
+  job: (typeof JOBS)[number]
+  check?: ComponentCheck
+  onChanged: () => void
+}): ReactElement {
   const { toast, refreshHost } = useApp()
   const [state, setState] = useState<DownloadEvent>({ id: job.id, phase: 'idle' })
   const [busy, setBusy] = useState(false)
@@ -87,12 +109,32 @@ function JobCard({ job }: { job: (typeof JOBS)[number] }): ReactElement {
     }
   }
 
-  async function start(): Promise<void> {
+  async function start(forceInstall = false): Promise<void> {
     setBusy(true)
     try {
-      const r = await window.api.startDownload(job.id)
+      const r = await window.api.startDownload(job.id, forceInstall)
       toast(r.message, r.ok ? 'success' : 'error')
       if (r.ok && job.id === 'qemu') await refreshHost()
+      onChanged()
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  /** Resolves the newest file and installs it, even when a copy is already
+   *  installed (the QEMU update path). */
+  async function updateLatest(): Promise<void> {
+    setBusy(true)
+    try {
+      const r = await window.api.resolveDownload(job.id)
+      if (!r.ok) {
+        toast(r.message, 'error')
+        return
+      }
+      const started = await window.api.startDownload(job.id, true)
+      toast(started.message, started.ok ? 'success' : 'error')
+      if (started.ok && job.id === 'qemu') await refreshHost()
+      onChanged()
     } finally {
       setBusy(false)
     }
@@ -104,13 +146,19 @@ function JobCard({ job }: { job: (typeof JOBS)[number] }): ReactElement {
     <Card>
       <header className="mb-3 flex items-start justify-between gap-3">
         <div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <h2 className="text-sm font-semibold">{job.title}</h2>
             <Pill kind={job.tag === 'Required' ? 'warn' : job.tag === 'Recommended' ? 'accent' : 'muted'}>{job.tag}</Pill>
+            {check && <Pill kind={CHECK_KIND[check.state]}>{CHECK_LABEL[check.state]}</Pill>}
           </div>
           <p className="mt-1 text-xs leading-relaxed" style={{ color: 'var(--a64-muted)' }}>
             {job.description}
           </p>
+          {check?.state === 'outdated' && (
+            <p className="mt-1 text-xs leading-relaxed" style={{ color: 'var(--a64-warn)' }}>
+              {check.message}
+            </p>
+          )}
         </div>
       </header>
 
@@ -183,11 +231,16 @@ function JobCard({ job }: { job: (typeof JOBS)[number] }): ReactElement {
         {state.phase === 'idle' && state.message && (
           <div className="flex items-center justify-between gap-2 text-xs" style={{ color: 'var(--a64-muted)' }}>
             <span className="truncate">{state.message}</span>
-            {state.destPath && <span className="shrink-0">{fmt(state.receivedBytes ?? 0)}</span>}
+            {(state.totalBytes ?? 0) > 0 && <span className="shrink-0">{fmt(state.totalBytes ?? 0)}</span>}
           </div>
         )}
 
         <div className="flex flex-wrap gap-2">
+          {check?.state === 'outdated' && (state.phase === 'idle' || state.phase === 'done') && (
+            <button className="btn-primary" disabled={busy} onClick={() => void updateLatest()}>
+              <RotateCw size={14} /> Update to the newest version
+            </button>
+          )}
           {state.phase === 'idle' && !state.destPath && (
             <button className="btn-secondary" disabled={busy} onClick={() => void resolve()}>
               <RotateCw size={14} /> {job.idleAction}
@@ -221,6 +274,25 @@ export default function Downloads(): ReactElement {
   const [gtBusy, setGtBusy] = useState(false)
   const [gtHostUrl, setGtHostUrl] = useState('')
   const [gtScriptPath, setGtScriptPath] = useState('')
+  const [checks, setChecks] = useState<ComponentCheck[] | null>(null)
+  const [checking, setChecking] = useState(false)
+
+  const refreshChecks = useCallback(async () => {
+    setChecking(true)
+    try {
+      setChecks(await window.api.checkComponents())
+    } catch {
+      setChecks(null)
+    } finally {
+      setChecking(false)
+    }
+  }, [])
+
+  // Check the installed/downloaded components once when the screen opens, so
+  // outdated tools are visible without the user having to ask.
+  useEffect(() => {
+    void refreshChecks()
+  }, [refreshChecks])
 
   async function prepareGuestTools(): Promise<void> {
     setGtBusy(true)
@@ -264,10 +336,41 @@ export default function Downloads(): ReactElement {
             resumed if interrupted.
           </p>
         </div>
-        <button className="btn-secondary" onClick={() => void window.api.openDownloadsDir()}>
-          <FolderOpen size={15} /> Open downloads folder
-        </button>
+        <div className="flex flex-wrap gap-2">
+          <button className="btn-secondary" disabled={checking} onClick={() => void refreshChecks()}>
+            {checking ? <Spinner size={14} /> : <RotateCw size={15} />} Check for updates
+          </button>
+          <button className="btn-secondary" onClick={() => void window.api.openDownloadsDir()}>
+            <FolderOpen size={15} /> Open downloads folder
+          </button>
+        </div>
       </header>
+
+      {checks && (
+        <div
+          className="rounded-lg border px-4 py-3 text-xs leading-relaxed"
+          style={{ borderColor: 'var(--a64-border)', background: 'var(--a64-panel)' }}
+        >
+          {checks.filter((c) => c.state === 'outdated').length === 0 ? (
+            <span style={{ color: 'var(--a64-good)' }}>
+              {checks.every((c) => c.state === 'current')
+                ? 'All components are up to date.'
+                : 'Downloaded components are up to date.'}
+            </span>
+          ) : (
+            <div className="space-y-1">
+              <strong style={{ color: 'var(--a64-warn)' }}>Updates available</strong>
+              {checks
+                .filter((c) => c.state === 'outdated')
+                .map((c) => (
+                  <div key={c.id} style={{ color: 'var(--a64-muted)' }}>
+                    <span style={{ color: 'var(--a64-text)' }}>{c.title}</span> — {c.message}
+                  </div>
+                ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {host?.qemuInstalled && (
         <div className="flex items-center gap-3 rounded-lg border px-4 py-3 text-sm" style={{ borderColor: 'var(--a64-border)', background: 'var(--a64-panel)' }}>
@@ -280,7 +383,12 @@ export default function Downloads(): ReactElement {
 
       <div className="grid gap-4 lg:grid-cols-2">
         {JOBS.map((j) => (
-          <JobCard key={j.id} job={j} />
+          <JobCard
+            key={j.id}
+            job={j}
+            check={checks?.find((c) => c.id === j.id)}
+            onChanged={() => void refreshChecks()}
+          />
         ))}
         <div className="panel flex items-start gap-3 p-4 lg:col-span-2">
           <div className="text-xs leading-relaxed" style={{ color: 'var(--a64-muted)' }}>

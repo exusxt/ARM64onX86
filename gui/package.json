@@ -1,13 +1,9 @@
 {
   "name": "arm64-on-x86",
   "productName": "ARM64onX86",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Run Windows 11 ARM64 virtual machines on x86 Windows PCs using QEMU.",
   "homepage": "https://github.com/exusxt/ARM64onX86",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/exusxt/ARM64onX86"
-  },
   "main": "./out/main/index.js",
   "author": "ARM64onX86 contributors",
   "license": "MIT",
@@ -21,6 +17,7 @@
     "dist:win": "npm run build && electron-builder --win"
   },
   "dependencies": {
+    "electron-updater": "^6.8.11",
     "lucide-react": "^0.441.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"

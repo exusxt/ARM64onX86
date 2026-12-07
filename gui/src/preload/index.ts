@@ -3,7 +3,7 @@
 // method is a thin ipcRenderer.invoke/send wrapper over the main-process IPC.
 
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
-import type { AppConfig, DownloadEvent, DownloadJobId, HostInfo, LogEntry, OpResult, RunningVm, SetupEvent, StartResult, VmConfig, VmRuntimeEvent, VncFrame, VncInput, VncStatus } from '../shared/types'
+import type { AppConfig, ComponentCheck, DownloadEvent, DownloadJobId, HostInfo, LogEntry, OpResult, RunningVm, SetupEvent, StartResult, UpdateStatus, VmConfig, VmRuntimeEvent, VncFrame, VncInput, VncStatus } from '../shared/types'
 
 const api = {
   // App + config.
@@ -53,12 +53,21 @@ const api = {
   guestToolsScriptPath: (): Promise<string> => ipcRenderer.invoke('tools:guestToolsScriptPath'),
   guestToolsServerUrl: (): Promise<string> => ipcRenderer.invoke('tools:guestToolsServerUrl'),
 
+  // Compares what is installed/on disk with what is published upstream.
+  checkComponents: (): Promise<ComponentCheck[]> => ipcRenderer.invoke('downloads:checkUpdates'),
+
+  // App auto-updater.
+  updateStatus: (): Promise<UpdateStatus> => ipcRenderer.invoke('update:status'),
+  updateCheck: (): Promise<UpdateStatus> => ipcRenderer.invoke('update:check'),
+  updateInstall: (): Promise<void> => ipcRenderer.invoke('update:install'),
+
   // Real downloads (QEMU installer, Windows 11 ARM64 ISO, virtio-win).
   downloadsDir: (): Promise<string> => ipcRenderer.invoke('downloads:dir'),
   downloadStatus: (): Promise<Record<DownloadJobId, DownloadEvent>> => ipcRenderer.invoke('downloads:status'),
   resolveDownload: (id: DownloadJobId): Promise<StartResult & { info?: { fileName: string; url: string; sizeBytes: number | null; destPath: string } }> =>
     ipcRenderer.invoke('downloads:resolve', id),
-  startDownload: (id: DownloadJobId): Promise<StartResult> => ipcRenderer.invoke('downloads:start', id),
+  startDownload: (id: DownloadJobId, forceInstall?: boolean): Promise<StartResult> =>
+    ipcRenderer.invoke('downloads:start', id, forceInstall),
   cancelDownload: (id: DownloadJobId): Promise<void> => ipcRenderer.invoke('downloads:cancel', id),
   openDownloadsDir: (): Promise<void> => ipcRenderer.invoke('downloads:openDir'),
 
@@ -118,6 +127,11 @@ const api = {
     const listener = (_e: IpcRendererEvent, status: VncStatus): void => cb(status)
     ipcRenderer.on('vnc:status', listener)
     return () => ipcRenderer.removeListener('vnc:status', listener)
+  },
+  onUpdateEvent: (cb: (status: UpdateStatus) => void): (() => void) => {
+    const listener = (_e: IpcRendererEvent, status: UpdateStatus): void => cb(status)
+    ipcRenderer.on('update:event', listener)
+    return () => ipcRenderer.removeListener('update:event', listener)
   }
 }
 

@@ -32,10 +32,18 @@ export class Store {
         defaultVmDir: typeof raw.defaultVmDir === 'string' && raw.defaultVmDir ? raw.defaultVmDir : join(this.userData, 'vms'),
         qemuAutoDetected: raw.qemuAutoDetected !== false,
         win11IsoPath: typeof raw.win11IsoPath === 'string' ? raw.win11IsoPath : null,
-        downloadPaths: raw.downloadPaths && typeof raw.downloadPaths === 'object' ? (raw.downloadPaths as AppConfig['downloadPaths']) : {}
+        downloadPaths: raw.downloadPaths && typeof raw.downloadPaths === 'object' ? (raw.downloadPaths as AppConfig['downloadPaths']) : {},
+        qemuBuild: typeof raw.qemuBuild === 'string' ? raw.qemuBuild : null
       }
     } catch {
-      return { qemuPath: null, defaultVmDir: join(this.userData, 'vms'), qemuAutoDetected: true, win11IsoPath: null, downloadPaths: {} }
+      return {
+        qemuPath: null,
+        defaultVmDir: join(this.userData, 'vms'),
+        qemuAutoDetected: true,
+        win11IsoPath: null,
+        downloadPaths: {},
+        qemuBuild: null
+      }
     }
   }
 

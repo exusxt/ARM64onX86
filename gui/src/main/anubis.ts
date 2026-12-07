@@ -10,7 +10,8 @@
  * milliseconds of CPU on any modern machine.
  *
  * The protocol is version-pinned by the strings embedded in the challenge
- * page; if the server changes it, getAnubisCookie() returns null and the
+ * page; if the server changes it, getAnubisSession() reports a gated host
+ * without a cookie and the
  * downloader falls back to a clear "manual download" error instead of
  * silently writing HTML into the target file.
  */
@@ -171,32 +172,60 @@ function solve(randomData: string, difficulty: number): { response: string; nonc
   }
 }
 
+/** Total size from a probe response (Content-Length, or Content-Range total). */
+function sizeFromResponse(res: RawResponse): number | null {
+  if (res.status === 206) {
+    const m = /(\d+|\*)$/.exec(res.headers['content-range'] ?? '')
+    const full = m ? Number(m[1]) : 0
+    if (full > 0) return full
+  }
+  const len = Number(res.headers['content-length'])
+  return Number.isFinite(len) && len > 0 ? len : null
+}
+
+/** What the initial probe learned about a (possibly gated) download URL. */
+export interface AnubisSession {
+  /** True when the host answered with an Anubis proof-of-work page. */
+  protectedByGate: boolean
+  /** "name=value" auth cookie to attach to real requests, if one was earned. */
+  cookie: string | null
+  /** Size of the real file, when the first probe already returned it. */
+  sizeBytes: number | null
+}
+
 /**
- * Solves the Anubis challenge for `targetUrl` and returns the auth cookie
- * ("name=value") to attach to real requests. Returns null when the host is
- * not protected (already served the file) or the challenge could not be
- * parsed (protocol changed) — never throws for network hiccups; the caller
- * decides how to surface failures.
+ * Probes `targetUrl`: when it is Anubis-protected, solves the proof-of-work
+ * challenge and returns the auth cookie; when it is not protected it returns
+ * the straight response's size. Never throws on protocol drift — a gated host
+ * with an unparseable challenge yields `{ protectedByGate: true, cookie: null }`
+ * so the caller can show a clear error instead of writing HTML into a file.
  */
-export async function getAnubisCookie(targetUrl: string): Promise<string | null> {
+export async function getAnubisSession(targetUrl: string): Promise<AnubisSession> {
   const origin = new URL(targetUrl).origin
   const probe = await rawGet(targetUrl, { Range: 'bytes=0-131071' }, 131072)
-  if (probe.status !== 200 && probe.status !== 206) return null
+  if (probe.status !== 200 && probe.status !== 206) {
+    return { protectedByGate: false, cookie: null, sizeBytes: null }
+  }
   const html = probe.body.toString('utf8')
-  if (!html.includes('anubis_challenge')) return null
+  if (!html.includes('anubis_challenge')) {
+    // Not gated: either the file itself (206) or a plain download page.
+    return { protectedByGate: false, cookie: null, sizeBytes: sizeFromResponse(probe) }
+  }
 
   const m = html.match(CHALLENGE_RE)
-  if (!m) return null
+  if (!m) return { protectedByGate: true, cookie: null, sizeBytes: null }
   let challenge: { rules: { difficulty: number }; challenge: { id: string; randomData: string } }
   try {
     challenge = JSON.parse(m[1])
   } catch {
-    return null
+    return { protectedByGate: true, cookie: null, sizeBytes: null }
   }
   const difficulty = challenge.rules?.difficulty
   const id = challenge.challenge?.id
   const randomData = challenge.challenge?.randomData
-  if (!Number.isFinite(difficulty) || !id || !randomData) return null
+  if (!Number.isFinite(difficulty) || !id || !randomData) {
+    return { protectedByGate: true, cookie: null, sizeBytes: null }
+  }
 
   const { response, nonce } = solve(randomData, difficulty)
 
@@ -211,5 +240,5 @@ export async function getAnubisCookie(targetUrl: string): Promise<string | null>
   const params = new URLSearchParams({ id, response, nonce: String(nonce), redir: targetUrl, elapsedTime: String(nonce) })
   const passUrl = new URL(`${base}/.within.website/x/cmd/anubis/api/pass-challenge?${params}`, origin).toString()
   const pass = await rawGet(passUrl, { Cookie: jarFrom(probe.headers) }, 8192)
-  return authCookieFrom(pass.headers)
+  return { protectedByGate: true, cookie: authCookieFrom(pass.headers), sizeBytes: null }
 }
