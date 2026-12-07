@@ -128,6 +128,15 @@ function answerFile(vm: VmConfig, virtioDrivers: boolean): string {
       </DiskConfiguration>
       <ImageInstall>
         <OSImage>
+          <!-- Windows 11 Pro is image 6 on the multi-edition ARM64 media, and
+               matches the generic Pro key above. Without InstallFrom, Setup
+               still stops at the "select the operating system" page. -->
+          <InstallFrom>
+            <MetaData wcm:action="add">
+              <Key>/IMAGE/INDEX</Key>
+              <Value>6</Value>
+            </MetaData>
+          </InstallFrom>
           <InstallTo>
             <DiskID>0</DiskID>
             <PartitionID>3</PartitionID>
@@ -354,7 +363,12 @@ export function writeIso9660(outPath: string, files: Array<{ name: string; data:
   const ascii = (len: number): Buffer => Buffer.alloc(len, 0x20) // space padded
 
   const dirRecord = (extent: number, size: number, isDir: boolean, name: string): Buffer => {
-    const nameBuf = Buffer.from(name, 'latin1')
+    // ISO 9660 identifiers are upper case d-characters and every file needs a
+    // ";1" version suffix; Windows' CDFS driver (what Windows Setup uses) will
+    // not enumerate a directory whose records break that rule, so the answer
+    // file stayed invisible and Setup ran as if it had none.
+    const identifier = isDir ? name : `${name.toUpperCase()};1`
+    const nameBuf = Buffer.from(identifier, 'latin1')
     let len = 33 + nameBuf.length
     if (len % 2) len += 1
     const rec = Buffer.alloc(len)
@@ -379,9 +393,12 @@ export function writeIso9660(outPath: string, files: Array<{ name: string; data:
   let rootDirSize = 0
   const fileSizes = new Map<string, number>()
   for (const f of sorted) fileSizes.set(f.name, f.data.length)
+  // '.' and '..' are identified by a single 0x00 / 0x01 byte in ISO 9660. Literal
+  // dots make readers treat them as real subdirectories and recurse until they
+  // give up ("directory records form a loop"), so Windows never mounts the image.
   const rootRecords = (): Buffer[] => [
-    dirRecord(0, 0, true, '.'),
-    dirRecord(0, 0, true, '..'),
+    dirRecord(0, 0, true, '\u0000'),
+    dirRecord(0, 0, true, '\u0001'),
     ...fileNames.map((n) => dirRecord(0, fileSizes.get(n) ?? 0, false, n))
   ]
   rootDirSize = rootRecords().reduce((a, r) => a + r.length, 0)
@@ -417,7 +434,9 @@ export function writeIso9660(outPath: string, files: Array<{ name: string; data:
   bothU32(pvd, 132, pathTableSize) // path table size
   pvd.writeUInt32LE(18, 140) // L path table location
   pvd.writeUInt32BE(19, 148) // M path table location
-  const rootRec = dirRecord(rootDirSector, rootDirSize, true, '')
+  // The PVD's root record must carry a single 0x00 identifier byte (length 1),
+  // not an empty one: Windows' CDFS driver rejects the volume as unrecognised.
+  const rootRec = dirRecord(rootDirSector, rootDirSize, true, '\u0000')
   rootRec.copy(pvd, 156)
   ascii(128).copy(pvd, 190)
   ascii(128).copy(pvd, 318)
