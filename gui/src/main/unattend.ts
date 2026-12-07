@@ -376,7 +376,17 @@ export function writeIso9660(outPath: string, files: Array<{ name: string; data:
     rec[1] = 0
     bothU32(rec, 2, extent)
     bothU32(rec, 10, size)
-    rec.fill(0, 18, 25) // recording date: 1980-01-01
+    // Recording date is binary per ECMA-119: year since 1900, month, day, hour,
+    // minute, second, GMT offset. The previous all-zero field declared month 0,
+    // which Windows' CDFS accepted while listing a directory but refused when
+    // the file was actually opened.
+    rec[18] = 80
+    rec[19] = 1
+    rec[20] = 1
+    rec[21] = 0
+    rec[22] = 0
+    rec[23] = 0
+    rec[24] = 0
     rec[25] = isDir ? 0x02 : 0
     rec[26] = 0
     rec[27] = 0
@@ -401,10 +411,15 @@ export function writeIso9660(outPath: string, files: Array<{ name: string; data:
     dirRecord(0, 0, true, '\u0001'),
     ...fileNames.map((n) => dirRecord(0, fileSizes.get(n) ?? 0, false, n))
   ]
-  rootDirSize = rootRecords().reduce((a, r) => a + r.length, 0)
+  // A directory's data length must cover whole logical blocks; a raw sum of the
+  // record lengths leaves a partial block that CDFS will not serve files from.
+  rootDirSize = Math.ceil(rootRecords().reduce((a, r) => a + r.length, 0) / SECTOR) * SECTOR
 
-  // Path table: just the root entry.
-  const pathTableSize = 8
+  // Path table: just the root entry. Its identifier is a single 0x00 byte, so
+  // len_di is 1 and the entry (8 bytes header + name, padded to even) is 10.
+  // An empty identifier enumerates fine but Windows' CDFS then cannot resolve
+  // any path on the volume, which is why Setup never opened the answer file.
+  const pathTableSize = 10
 
   const rootDirSector = 18 + 2 // PVD + terminator + L + M path tables
   const fileStartSector = rootDirSector + Math.ceil(rootDirSize / SECTOR)
@@ -461,17 +476,19 @@ export function writeIso9660(outPath: string, files: Array<{ name: string; data:
   term.copy(out, 17 * SECTOR)
 
   // --- Path tables ---
-  const pathL = Buffer.alloc(8)
-  pathL[0] = 0 // name length (root)
+  const pathL = Buffer.alloc(pathTableSize)
+  pathL[0] = 1 // identifier length: the root's single 0x00 byte
   pathL[1] = 0
   pathL.writeUInt32LE(rootDirSector, 2)
   pathL.writeUInt16LE(1, 6)
+  pathL[8] = 0 // the root identifier
   pathL.copy(out, 18 * SECTOR)
-  const pathM = Buffer.alloc(8)
-  pathM[0] = 0
+  const pathM = Buffer.alloc(pathTableSize)
+  pathM[0] = 1
   pathM[1] = 0
   pathM.writeUInt32BE(rootDirSector, 2)
   pathM.writeUInt16BE(1, 6)
+  pathM[8] = 0
   pathM.copy(out, 19 * SECTOR)
 
   // --- Root directory ---
