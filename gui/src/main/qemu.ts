@@ -354,7 +354,9 @@ export function buildQemuArgs(
     args.push('-display', 'none')
   }
 
-  args.push('-device', 'qemu-xhci')
+  // p2/p3 widen the xHCI root ports: a VM can carry the system disk, three
+  // CDs, a keyboard and a tablet, which overflows the four default USB2 ports.
+  args.push('-device', 'qemu-xhci,p2=8,p3=8')
   args.push('-device', 'usb-kbd')
   args.push('-device', 'usb-tablet')
 
@@ -363,30 +365,21 @@ export function buildQemuArgs(
     args.push('-device', vm.diskInterface === 'usb' ? 'usb-storage,drive=hd0' : 'virtio-blk-pci,drive=hd0')
   }
 
-  // CD-ROM wiring. Setup resolves an install source through the ARC path of
-  // the drive it found it on, and a USB CD reports as
-  // [MULTI(0)DISK(0)CDROM(0)]: WinPE frequently cannot turn that into a drive
-  // letter ("unable to convert ARC path ... to NT path; status=0x80070002"),
-  // so install.wim is never found and the install aborts at the partition page
-  // with 0x80070001 - 0x40030. Each CD is therefore offered twice: on USB,
-  // which EDK2 always boots from, and on SATA, whose PCI ARC path always
-  // resolves. removable=on makes the emulated drive report media the way a
-  // real USB DVD drive does, which cdrom.sys needs to assign a drive letter.
-  let ahciPort = 0
-  let ahciAdded = false
-  const addSataCdrom = (path: string, id: string): void => {
-    if (!ahciAdded) {
-      args.push('-device', 'ich9-ahci,id=ahci0')
-      ahciAdded = true
-    }
-    args.push('-drive', `file=${q(path)},if=none,id=${id},readonly=on,media=cdrom`)
-    args.push('-device', `ide-cd,drive=${id},bus=ahci0.${ahciPort}`)
-    ahciPort += 1
-  }
+  // CD-ROM wiring. With MetaData-only InstallFrom (no explicit Path) Setup
+  // locates install.wim by walking the optical drives and converting each
+  // drive's ARC path to an NT path
+  // ("UnattendSearchSetupSourceDrive: Unable to convert ARC path
+  // [MULTI(0)DISK(0)CDROM(0)] to NT path"). That conversion fails for a CD on
+  // a PCI controller: the 'virt' machine has no SATA of its own, so an
+  // ich9-ahci CD shows up as exactly [MULTI(0)DISK(0)CDROM(0)] and WinPE
+  // cannot map it. Setup then never finds the image, aborts in the phase
+  // before it touches the disk (0x80070001 - 0x40030) and leaves the target
+  // disk completely untouched. Every CD therefore stays on usb-storage — the
+  // wiring the documented Windows-ARM64 QEMU recipes use — so WinPE enumerates
+  // it as an ordinary removable drive with a real drive letter.
   const addCdrom = (path: string, id: string): void => {
     args.push('-drive', `file=${q(path)},if=none,id=${id},readonly=on,media=cdrom`)
-    args.push('-device', `usb-storage,drive=${id},removable=on`)
-    addSataCdrom(path, `${id}s`)
+    args.push('-device', `usb-storage,drive=${id}`)
   }
 
   if (effectiveIso && existsSync(effectiveIso)) {
@@ -404,8 +397,7 @@ export function buildQemuArgs(
   // documented recipe always supplies this for the installer). Setup only
   // browses it for drivers, so the USB copy is enough.
   if (driversIsoPath && existsSync(driversIsoPath)) {
-    args.push('-drive', `file=${q(driversIsoPath)},if=none,id=vd0,readonly=on,media=cdrom`)
-    args.push('-device', 'usb-storage,drive=vd0,removable=on')
+    addCdrom(driversIsoPath, 'vd0')
   }
 
   // Optional data-exchange VHDX attached as a second disk.
