@@ -39,6 +39,21 @@ body {
   user-select: none;
 }
 
+/* The window is frameless (Electron `frame: false`), so the title bar has to
+   declare itself a drag region; otherwise Windows has no non-client area left
+   and the window can never be moved. Buttons inside it stay clickable and keep
+   the normal system resizing behaviour. */
+.titlebar {
+  -webkit-app-region: drag;
+  app-region: drag;
+}
+
+.titlebar-controls,
+.titlebar-controls * {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+
 * {
   scrollbar-width: thin;
   scrollbar-color: rgba(255, 255, 255, 0.18) transparent;

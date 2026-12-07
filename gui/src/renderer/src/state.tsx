@@ -33,7 +33,7 @@ interface AppState {
 }
 
 /** Phases during which the setup card stays open with live progress. */
-const SETUP_BUSY_PHASES: SetupEvent['phase'][] = ['checking', 'qemu', 'iso', 'tools', 'vm', 'starting']
+const SETUP_BUSY_PHASES: SetupEvent['phase'][] = ['checking', 'qemu', 'iso', 'tools', 'vm', 'starting', 'installing']
 
 const AppContext = createContext<AppState | null>(null)
 
@@ -113,7 +113,8 @@ export function AppProvider({ children }: { children: ReactNode }): ReactElement
         void refreshVms()
         void refreshRunning()
         toast(ev.message, 'success')
-        // Open the embedded console so the install is visible immediately.
+      } else if (ev.phase === 'installing') {
+        // Setup is running inside the VM for many minutes: show it.
         if (ev.vmId) setScreen('viewer')
       } else if (ev.phase === 'error' && ev.message) {
         toast(ev.message, 'error')

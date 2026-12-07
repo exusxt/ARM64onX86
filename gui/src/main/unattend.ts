@@ -15,19 +15,26 @@
  *   - virtio-win-guest-tools.exe  the installer payload (when downloaded).
  *
  * The ISO is plain ISO 9660 (level 2 long names, no Joliet needed) so Windows
- * can read it without any extension; the writer below is self-contained.
+ * can read it without any extension; the writer below is self-contained. It
+ * is attached as the VM's FIRST optical drive, because Windows only reads
+ * autounattend.xml from the drive that carries the installation media.
+ * When a phase cannot read that drive, the payload is fetched from the app.
  *
  * The user simply boots the VM and walks away: Windows partitions the first
  * disk, creates the account, and at first logon installs guest tools, then
  * reboots once into a ready desktop. No product key is entered (the edition
  * is selected via a generic key; activation is left to the user).
  */
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { VmConfig } from '../shared/types'
 import { GUEST_TOOLS_EXE } from './downloads'
 
 export const UNATTEND_ISO_FILENAME = 'unattend.iso'
+
+/** Port the app serves the guest-tools installer on for the guest. Baked into
+ *  the answer file, so it is fixed and only used while a VM boots. */
+export const GUEST_TOOLS_PORT = 49731
 
 const ANSWER_FILE = 'autounattend.xml'
 const INSTALL_SCRIPT = 'install-guest-tools.ps1'
@@ -38,30 +45,15 @@ const GENERIC_PRO_KEY = 'W269N-WFGWX-YVC9B-4J6C9-T83GX'
 const xmlEscape = (s: string): string =>
   s.replace(/[&<>"']/g, (c) => (['&amp;', '&lt;', '&gt;', '&quot;', '&apos;'][['&', '<', '>', '"', "'"].indexOf(c)]))
 
-/** WinPE driver-search entries so a virtio disk is visible before any inbox driver exists. */
-function virtioDriverPaths(): string {
-  const letters = ['D', 'E', 'F', 'G', 'H', 'I']
-  const kinds = ['viostor', 'vioscsi']
-  const entries = letters.flatMap((letter) =>
-    kinds.map(
-      (kind) => `        <PathAndCredentials wcm:action="add" wcm:keyValue="${kind}-${letter}">
-          <Path>${letter}:\\${kind}\\w11\\ARM64</Path>
-        </PathAndCredentials>`
-    )
-  )
-  return `    <component name="Microsoft-Windows-PnpCustomizationsWinPE" processorArchitecture="arm64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
-      <DriverPaths>
-${entries.join('\n')}
-      </DriverPaths>
-    </component>`
-}
+/** Image inside sources\install.wim to apply: 6 (Pro) on the official
+ *  multi-edition media, overridable per VM for single-edition images. */
+export const DEFAULT_IMAGE_INDEX = 6
 
-function answerFile(vm: VmConfig, virtioDrivers: boolean): string {
+function answerFile(vm: VmConfig): string {
+  const imageIndex = Number.isInteger(vm.imageIndex) && (vm.imageIndex ?? 0) > 0 ? vm.imageIndex : DEFAULT_IMAGE_INDEX
   const user = xmlEscape(vm.unattendUser)
   const pass = xmlEscape(vm.unattendPassword)
   const computer = xmlEscape((vm.name.replace(/[^A-Za-z0-9]/g, '') || 'WIN11ARM').slice(0, 15) || 'WIN11ARM')
-  const needsVirtioDisk = vm.diskInterface === 'virtio' || (Boolean(vm.vhdxPath) && vm.vhdxInterface === 'virtio')
-  const driverComponent = virtioDrivers && needsVirtioDisk ? `\n${virtioDriverPaths()}` : ''
   return `<?xml version="1.0" encoding="utf-8"?>
 <unattend xmlns="urn:schemas-microsoft-com:unattend">
   <settings pass="windowsPE">
@@ -73,7 +65,7 @@ function answerFile(vm: VmConfig, virtioDrivers: boolean): string {
       <SystemLocale>en-US</SystemLocale>
       <UILanguage>en-US</UILanguage>
       <UserLocale>en-US</UserLocale>
-    </component>${driverComponent}
+    </component>
     <component name="Microsoft-Windows-Setup" processorArchitecture="arm64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
       <UserData>
         <AcceptEula>true</AcceptEula>
@@ -128,13 +120,14 @@ function answerFile(vm: VmConfig, virtioDrivers: boolean): string {
       </DiskConfiguration>
       <ImageInstall>
         <OSImage>
-          <!-- Windows 11 Pro is image 6 on the multi-edition ARM64 media, and
-               matches the generic Pro key above. Without InstallFrom, Setup
-               still stops at the "select the operating system" page. -->
+          <!-- Windows 11 Pro is image 6 on the multi-edition ARM64 media and
+               matches the generic Pro key above; a single-edition image is 1.
+               Without InstallFrom, Setup stops at the "select the operating
+               system" page and the install is no longer unattended. -->
           <InstallFrom>
             <MetaData wcm:action="add">
               <Key>/IMAGE/INDEX</Key>
-              <Value>6</Value>
+              <Value>${imageIndex}</Value>
             </MetaData>
           </InstallFrom>
           <InstallTo>
@@ -146,27 +139,27 @@ function answerFile(vm: VmConfig, virtioDrivers: boolean): string {
       <RunSynchronous>
         <RunSynchronousCommand wcm:action="add">
           <Order>1</Order>
-          <Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassNRO /t REG_DWORD /d 1 /f</Path>
+          <Path>reg add HKLM\\SYSTEM\\Setup\\LabConfig /v BypassNRO /t REG_DWORD /d 1 /f</Path>
         </RunSynchronousCommand>
         <RunSynchronousCommand wcm:action="add">
           <Order>2</Order>
-          <Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassTPMCheck /t REG_DWORD /d 1 /f</Path>
+          <Path>reg add HKLM\\SYSTEM\\Setup\\LabConfig /v BypassTPMCheck /t REG_DWORD /d 1 /f</Path>
         </RunSynchronousCommand>
         <RunSynchronousCommand wcm:action="add">
           <Order>3</Order>
-          <Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassSecureBootCheck /t REG_DWORD /d 1 /f</Path>
+          <Path>reg add HKLM\\SYSTEM\\Setup\\LabConfig /v BypassSecureBootCheck /t REG_DWORD /d 1 /f</Path>
         </RunSynchronousCommand>
         <RunSynchronousCommand wcm:action="add">
           <Order>4</Order>
-          <Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassCPUCheck /t REG_DWORD /d 1 /f</Path>
+          <Path>reg add HKLM\\SYSTEM\\Setup\\LabConfig /v BypassCPUCheck /t REG_DWORD /d 1 /f</Path>
         </RunSynchronousCommand>
         <RunSynchronousCommand wcm:action="add">
           <Order>5</Order>
-          <Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassRAMCheck /t REG_DWORD /d 1 /f</Path>
+          <Path>reg add HKLM\\SYSTEM\\Setup\\LabConfig /v BypassRAMCheck /t REG_DWORD /d 1 /f</Path>
         </RunSynchronousCommand>
         <RunSynchronousCommand wcm:action="add">
           <Order>6</Order>
-          <Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassStorageCheck /t REG_DWORD /d 1 /f</Path>
+          <Path>reg add HKLM\\SYSTEM\\Setup\\LabConfig /v BypassStorageCheck /t REG_DWORD /d 1 /f</Path>
         </RunSynchronousCommand>
       </RunSynchronous>
     </component>
@@ -270,71 +263,116 @@ function answerFile(vm: VmConfig, virtioDrivers: boolean): string {
  * Silent, offline install of virtio drivers and the QEMU guest tools.
  * Specialize calls it as SYSTEM with -NoReboot. First logon calls it again
  * and reboots once so the new drivers come online; a marker stops a loop.
+ *
+ * The payload is looked for on every attached CD (it is the answer-file ISO)
+ * and, when that drive is not reachable, fetched from the app over QEMU
+ * user-mode networking (10.0.2.2 is the host). Every step is logged to
+ * C:\ProgramData\ARM64onX86\setup.log so a failure can be explained.
  */
 const INSTALL_SCRIPT_BODY = `# ARM64onX86 - silent install of virtio drivers and the QEMU guest tools.
 param([switch]$NoReboot)
 $ErrorActionPreference = 'SilentlyContinue'
-$marker = 'C:\\ProgramData\\ARM64onX86\\setup.done'
-New-Item -ItemType Directory -Force -Path (Split-Path $marker) | Out-Null
+$base = 'C:\ProgramData\ARM64onX86'
+$marker = Join-Path $base 'setup.done'
+$log = Join-Path $base 'setup.log'
+New-Item -ItemType Directory -Force -Path $base | Out-Null
 
-foreach ($l in 'D','E','F','G','H','I','J') {
+function Say($m) {
+  try { "$(Get-Date -Format o) $m" | Out-File -Append -FilePath $log } catch {}
+}
+
+Say "install-guest-tools started (NoReboot=$NoReboot)"
+
+$drives = @()
+foreach ($l in 'C','D','E','F','G','H','I','J','K','L') {
+  if (Test-Path -LiteralPath ($l + ':\')) { $drives += ($l + ':') }
+}
+
+$added = 0
+foreach ($root in $drives) {
   foreach ($d in 'viostor','vioscsi','NetKVM','viogpudo','Balloon','qxldod','vioinput','vioser','viofs','pvpanic') {
     foreach ($arch in 'ARM64','arm64') {
-      $dir = $l + ':\' + $d + '\w11\' + $arch
+      $dir = Join-Path $root ($d + '\w11\' + $arch)
       if (-not (Test-Path -LiteralPath $dir)) { continue }
       Get-ChildItem -LiteralPath $dir -Filter *.inf -ErrorAction SilentlyContinue | ForEach-Object {
         & pnputil.exe /add-driver $_.FullName /install | Out-Null
+        $added++
       }
     }
   }
 }
+Say "driver packages offered to pnputil: $added"
 
-$exe = Join-Path $PSScriptRoot '${GUEST_TOOLS_EXE}'
-$ga = 'C:\\Program Files\\Virtio-Win\\guest-agent\\qemu-ga.exe'
-if ((Test-Path -LiteralPath $exe) -and -not (Test-Path -LiteralPath $ga)) {
-  $p = Start-Process -FilePath $exe -ArgumentList '/install','/quiet','/norestart','ACCEPTEULA=1' -Wait -PassThru
-  if ($p.ExitCode -eq 0 -or $p.ExitCode -eq 3010) {
-    Set-Service -Name 'QEMU-GA' -StartupType Automatic -ErrorAction SilentlyContinue
-    Start-Service -Name 'QEMU-GA' -ErrorAction SilentlyContinue
+$ga = 'C:\Program Files\Virtio-Win\guest-agent\qemu-ga.exe'
+$exe = $null
+foreach ($root in $drives) {
+  $candidate = Join-Path $root '${GUEST_TOOLS_EXE}'
+  if (Test-Path -LiteralPath $candidate) { $exe = $candidate; break }
+}
+
+if (-not (Test-Path -LiteralPath $ga)) {
+  if (-not $exe) {
+    # The answer-file drive was not readable from this phase: pull the
+    # installer from the app instead (user-mode NAT maps the host to 10.0.2.2).
+    $tmp = Join-Path $env:TEMP '${GUEST_TOOLS_EXE}'
+    try {
+      Say 'payload not on any CD, fetching it from the host'
+      Invoke-WebRequest -Uri 'http://10.0.2.2:${GUEST_TOOLS_PORT}/${GUEST_TOOLS_EXE}' -OutFile $tmp -UseBasicParsing -TimeoutSec 60
+      $exe = $tmp
+    } catch { Say "guest-tools installer unavailable: $_" }
+  }
+  if ($exe -and (Test-Path -LiteralPath $exe)) {
+    Say "installing $exe"
+    $p = Start-Process -FilePath $exe -ArgumentList '/install','/quiet','/norestart','ACCEPTEULA=1' -Wait -PassThru
+    Say "installer exit code $($p.ExitCode)"
+    if ($p.ExitCode -eq 0 -or $p.ExitCode -eq 3010) {
+      Set-Service -Name 'QEMU-GA' -StartupType Automatic -ErrorAction SilentlyContinue
+      Start-Service -Name 'QEMU-GA' -ErrorAction SilentlyContinue
+    }
+    Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue
   }
 }
+Say ("guest agent present: " + (Test-Path -LiteralPath $ga))
 
 $Console = $args -contains '-Console'
-if ($NoReboot -or (Test-Path -LiteralPath $marker)) { exit 0 }
+if ($NoReboot -or (Test-Path -LiteralPath $marker)) { Say 'done, no reboot requested'; exit 0 }
 Set-Content -LiteralPath $marker -Value 'done'
-if ($Console) {
-  # First logon: log the result, sign the desktop in automatically once more
-  # and reboot into the finished install, so the user lands on a ready
-  # Windows with the drivers and the guest agent already running.
-  try {
-    $log = 'C:\\ProgramData\\ARM64onX86\\setup.log'
-    "drivers+guest-tools finished $(Get-Date -Format o); guest-agent=" + (Test-Path -LiteralPath $ga) | Out-File -Append -FilePath $log
-    $Winlogon = 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon'
-    Set-ItemProperty -Path $Winlogon -Name 'AutoAdminLogon' -Value '1'
-    Set-ItemProperty -Path $Winlogon -Name 'DefaultUserName' -Value '$user'
-    Set-ItemProperty -Path $Winlogon -Name 'DefaultPassword' -Value '$pass'
-  } catch {}
-  shutdown.exe /r /t 30 /c "ARM64onX86 finished installing drivers"
-  exit 0
-}
-shutdown.exe /r /t 20 /c "ARM64onX86 finished installing drivers"
+
+# Sign the desktop in automatically from now on, so the user lands on a ready
+# Windows after the single reboot that brings the new drivers online.
+$Winlogon = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+Set-ItemProperty -Path $Winlogon -Name 'AutoAdminLogon' -Value '1'
+Set-ItemProperty -Path $Winlogon -Name 'DefaultUserName' -Value '\${vm.unattendUser}'
+Set-ItemProperty -Path $Winlogon -Name 'DefaultPassword' -Value '\${vm.unattendPassword}'
+Say 'rebooting to finish the install'
+if ($Console) { shutdown.exe /r /t 30 /c "ARM64onX86 finished installing drivers" }
+else { shutdown.exe /r /t 20 /c "ARM64onX86 finished installing drivers" }
 exit 0
 `
+
 
 /** Builds the unattended-install ISO and returns its path. */
 export function buildUnattendedPackage(
   vm: VmConfig,
   downloadsDir: string,
-  workDir: string,
-  options?: { virtioDrivers?: boolean }
+  workDir: string
 ): { isoPath: string; hasGuestTools: boolean } {
   const dir = join(workDir, 'unattend', vm.id)
   rmSync(dir, { recursive: true, force: true })
   mkdirSync(dir, { recursive: true })
 
   const files: Array<{ name: string; data: Buffer }> = [
-    { name: ANSWER_FILE, data: Buffer.from(answerFile(vm, Boolean(options?.virtioDrivers)), 'utf8') },
-    { name: INSTALL_SCRIPT, data: Buffer.from(INSTALL_SCRIPT_BODY, 'utf8') }
+    { name: ANSWER_FILE, data: Buffer.from(answerFile(vm), 'utf8') },
+    {
+      name: INSTALL_SCRIPT,
+      data: Buffer.from(
+        INSTALL_SCRIPT_BODY.replace(/\$\{vm\.unattendUser\}/g, xmlEscape(vm.unattendUser)).replace(
+          /\$\{vm\.unattendPassword\}/g,
+          xmlEscape(vm.unattendPassword)
+        ),
+        'utf8'
+      )
+    }
   ]
   const exePath = join(downloadsDir, GUEST_TOOLS_EXE)
   const hasGuestTools = existsSync(exePath)
@@ -343,6 +381,74 @@ export function buildUnattendedPackage(
   const isoPath = join(dir, UNATTEND_ISO_FILENAME)
   writeIso9660(isoPath, files)
   return { isoPath, hasGuestTools }
+}
+
+/**
+ * Reads the sizes of the files at the root of an ISO 9660 volume (PVD, root
+ * directory record and its file records only; no subdirectories). Used to
+ * tell which edition the image's sources\install.wim carries *before* the
+ * install starts, so a mismatched image index cannot break Setup.
+ */
+export function readIsoRootFiles(isoPath: string): Map<string, number> | null {
+  const SECTOR = 2048
+  let fd: number | null = null
+  try {
+    fd = openSync(isoPath, 'r')
+    const sector = (n: number): Buffer => {
+      const b = Buffer.alloc(SECTOR)
+      const read = readSync(fd!, b, 0, SECTOR, n * SECTOR)
+      return read === SECTOR ? b : b.subarray(0, read)
+    }
+    const pvd = sector(16)
+    if (pvd.toString('latin1', 1, 6) !== 'CD001' || pvd[0] !== 1) return null
+    // The same 34-byte directory record shape is used in the PVD and in the
+    // root directory, so one parser reads both.
+    const parseRecord = (b: Buffer, at: number): { name: string; size: number } | null => {
+      const len = b[at] ?? 0
+      if (len < 34 || at + len > b.length) return null
+      const size = b.readUInt32LE(at + 10)
+      const nameLen = b[at + 32]
+      const name = b.toString('latin1', at + 33, at + 33 + nameLen)
+      return { name, size }
+    }
+    const root = parseRecord(pvd, 156)
+    if (!root) return null
+    const rootExtent = pvd.readUInt32LE(156 + 2)
+    const files = new Map<string, number>()
+    // Records never straddle a sector boundary in a valid image, so each
+    // 2048-byte block is parsed on its own.
+    for (let s = 0; s < 64; s++) {
+      const block = sector(rootExtent + s)
+      if (block.length < 34) break
+      let at = 0
+      let empty = true
+      while (at + 34 <= block.length && block[at] > 0) {
+        empty = false
+        const rec = parseRecord(block, at)
+        if (!rec) break
+        const { name, size } = rec
+        if (name !== '\u0000' && name !== '\u0001') {
+          files.set(name.replace(/;\d+$/, '').toLowerCase(), size)
+        }
+        at += block[at]
+      }
+      if (empty) break
+      // Stop once this is past the directory's own data length.
+      const consumed = (s + 1) * SECTOR
+      if (consumed >= root.size) break
+    }
+    return files.size > 0 ? files : null
+  } catch {
+    return null
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd)
+      } catch {
+        // nothing to release
+      }
+    }
+  }
 }
 
 /**
@@ -518,4 +624,3 @@ export function writeIso9660(outPath: string, files: Array<{ name: string; data:
 
   writeFileSync(outPath, out)
 }
-

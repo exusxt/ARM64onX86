@@ -1,72 +1,80 @@
 # Remaining work
 
-Status after the **0.2.0** release: one-click setup now follows the install
-through to a usable desktop, components are checked against upstream, the viewer
-has fullscreen, and the app updates itself.
+Status after the 0.2.x fixes: the first boot now reaches Windows Setup with a
+valid answer file, the app diagnoses its own installs, and the window can be
+moved again. The list below is what is still open.
 
-## Done in 0.2.0
+## Fixed in 0.2.x
 
-- **Setup checks for updates first.** The one-click flow compares the installed
-  QEMU build with the newest official installer and updates QEMU when it is
-  behind. The Downloads screen also runs the same check on open (and from
-  *Check for updates*), covering QEMU, the Windows image and both fedorapeople
-  files (size comparison).
-- **One-click setup really is unattended.** It downloads the QEMU guest tools
-  (virtio drivers + guest agent + SPICE agent) before building the answer ISO,
-  passes the virtio driver paths into the WinPE pass when the drivers ISO is
-  attached, enables the unattended install on reused VMs, and falls back to the
-  USB disk interface when the virtio ISO cannot be fetched. The install then
-  installs drivers/tools at specialize + first logon and reboots once into a
-  desktop; the app reports the milestone over `setup:event`.
-- **Download sizes.** Resolved jobs now carry the real total size (including
-  from an Anubis probe), so cards show e.g. `Download (1.2 GB)` instead of
-  `0 B`, and a changed upstream file is re-downloaded instead of appended to.
-- **Viewer fullscreen.** The console header has a *Fullscreen* button; Esc or
-  the on-screen button leaves it. Pointer mapping accounts for the letterboxed
-  framebuffer.
-- **Auto-updater.** `electron-updater` checks GitHub Releases on launch and every
-  four hours, downloads in the background and prompts to restart and install.
-  Settings → App updates shows status with a manual *Check now*.
+- **The answer file is really read.** The answer ISO is attached as the VM's
+  *first* optical drive (all drives stay on `usb-storage`), because Setup only
+  reads `autounattend.xml` from the drive that carries the installation media.
+  `<RunSynchronousCommand>` registry paths were double-escaped (`HKLMSYSTEMSetup`),
+  so every LabConfig bypass failed; they now really set
+  `HKLM\SYSTEM\Setup\LabConfig`.
+- **The applied image index is detected, not guessed.** Setup installs
+  `sources\install.wim` image N. The official multi-edition ARM64 ISO has
+  Windows 11 Pro at 6, single-edition media only have 1; asking for a missing
+  index is one way to get `0x80070001 - 0x40030` right after Setup starts.
+  `readIsoRootFiles()` reads the ISO's root directory and settles the index
+  once per image; the VM form exposes it as *Edition (install.wim index)*.
+- **Installs explain themselves.** Once the guest agent answers, the app reads
+  `C:\ProgramData\ARM64onX86\setup.log` out of Windows; if the image was never
+  applied it also reads the tail of `C:\Windows\Panther\setupact.log` and logs
+  the interesting lines, so a failed install names its cause in the app log.
+- **Setup progress matches reality.** The flow reports `starting` while Setup
+  runs, `installing` once Setup restarts into the image apply, and `done` only
+  when the guest agent proves the drivers and guest tools are installed.
+- **The window can be moved.** The frameless window had no drag region; the
+  title bar now sets `-webkit-app-region: drag` and the buttons `no-drag`.
 
 ## Still missing
 
-### P1 – needs a real run
+### P0 - the install itself
 
-1. **End-to-end install run.** The flow is implemented but a complete Windows 11
-   ARM64 install (answer file → reboot → specialize driver install → first-logon
-   tools install → desktop) has not been watched to completion with the 5–6 GB
-   ISO. Verify the guest-tools task in particular.
-2. **Update publishing.** The updater needs GitHub Releases with `latest.yml`
-   and the `.blockmap` from an electron-builder publish run (`GH_TOKEN`). The
-   build generates the files; uploading them is a release step.
-3. **Answer-file coverage.** Only the regional pages already listed are
-   pre-answered; a page that appears pauses the install (click in the console).
-4. **Disk throughput.** The default remains `usb-storage`; the automatic switch
-   to virtio-blk after the drivers are installed is not implemented (a wrong
-   switch would make an installed VM unbootable).
+1. **A complete install has not been watched end to end on this host.** The
+   answer file, answer-ISO ordering, LabConfig bypasses and the image index are
+   in place, but the last observed failure (`0x80070001 - 0x40030`) was never
+   confirmed fixed against a real ISO. Boot a VM with automatic setup and watch
+   the app log: it now prints the guest setup log or the Setup log excerpt.
+2. **Disk interface.** The default stays `usb-storage`; switching to virtio-blk
+   after the drivers are installed is not implemented (a wrong switch makes an
+   installed VM unbootable).
 
-### P2 – polish and robustness
+### P1 - release plumbing
 
-5. **Console performance.** Raw-only encoding is ~1.9 MB per full frame; add
+3. **Update publishing.** `electron-updater` needs GitHub Releases carrying
+   `latest.yml` and the `.blockmap` from an electron-builder publish run
+   (`GH_TOKEN`); the build writes them, uploading them is a release step.
+4. **Code signing.** The NSIS installer and the app are unsigned; Windows shows
+   SmartScreen warnings.
+
+### P2 - polish
+
+5. **Console performance.** Raw encoding is ~1.9 MB per full frame; add
    `zrle`/`tight` decoding and skip unchanged frames.
 6. **Console features.** No clipboard, zoom/fit toggle, reconnect backoff UI,
    multi-monitor or cursor shape handling.
-7. **Packaging.** No code signing; the NSIS uninstaller does not remove a QEMU
-   install the app performed.
-8. **Download integrity.** Resume works per file, but content is verified only
-   by size (no hash / ETag).
-9. **Tests and CI.** No unit tests for arg building / RFB framing / answer-file
-   generation and no pipeline running `typecheck` + `build`.
+7. **Answer-file coverage.** Only the regional/account pages already listed are
+   pre-answered; a page that still appears pauses the install (click in the
+   console, or extend the answer file).
+8. **Download integrity.** Resume works per file, content is verified by size
+   only (no hash / ETag).
+9. **Tests.** No unit tests for arg building, RFB framing, the answer file or
+   the ISO writer/reader, and no CI coverage of the installer flow.
 10. **Localisation.** UI is English-only, no i18n scaffolding.
 11. **VM management.** No snapshots, disk resize, export/import or clone.
-12. **Screenshots.** Capture real Dashboard/Viewer screenshots before publishing.
 
 ## Notes for the next session
 
 - QEMU 11 **stops sending framebuffer updates** if the client sends
-  `SetPixelFormat`: every update request is then answered with a colour map and
-  the console stays black. `vnc.ts` therefore keeps the server's announced
-  32bpp BGRX format and must not send that message.
-- A static guest screen produces no updates (normal RFB behaviour); the console
-  therefore looks frozen until the guest repaints, which is expected.
-- Build/verify/release: `cd gui; npm run typecheck; npm run build; npm run dist:win`.
+  `SetPixelFormat`: every update is then answered with a colour map and the
+  console stays black. `vnc.ts` keeps the announced 32bpp BGRX format and must
+  not send that message.
+- A static guest screen produces no updates (normal RFB behaviour), so the
+  console looks frozen until the guest repaints.
+- The guest tools installer is served by the app on port 49731 for the guest
+  (`http://10.0.2.2:49731/virtio-win-guest-tools.exe`) and is also carried on
+  the answer ISO, so the first-logon script has two independent sources.
+- Build/verify/release: `cd gui; npm run typecheck; npm run build; npm run
+  dist:win`.

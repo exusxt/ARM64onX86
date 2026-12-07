@@ -12,7 +12,7 @@ export default function TitleBar(): ReactElement {
 
   return (
     <div
-      className="flex h-10 shrink-0 items-center justify-between border-b pl-4"
+      className="titlebar flex h-10 shrink-0 items-center justify-between border-b pl-4"
       style={{ borderColor: 'var(--a64-border)', background: 'var(--a64-deep)' }}
       onDoubleClick={() => void window.api.windowToggleMaximize()}
     >
@@ -26,7 +26,7 @@ export default function TitleBar(): ReactElement {
           Beta
         </span>
       </div>
-      <div className="flex h-full">
+      <div className="titlebar-controls flex h-full">
         <button
           className="flex h-full w-11 items-center justify-center text-a64-muted transition-colors hover:bg-a64-panel2 hover:text-a64-text"
           onClick={() => void window.api.windowMinimize()}

@@ -12,7 +12,8 @@ const SETUP_STEPS: Array<{ phase: SetupPhase; label: string }> = [
   { phase: 'iso', label: 'Get the Windows 11 ARM64 ISO' },
   { phase: 'tools', label: 'Fetch the virtio drivers and QEMU guest tools' },
   { phase: 'vm', label: 'Create the virtual machine and its disk' },
-  { phase: 'starting', label: 'Boot the unattended Windows Setup' }
+  { phase: 'starting', label: 'Boot the unattended Windows Setup' },
+  { phase: 'installing', label: 'Install Windows, the drivers and the guest tools' }
 ]
 
 export default function Dashboard(): ReactElement {

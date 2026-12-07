@@ -52,6 +52,9 @@ export default function VmForm({ vm, onClose }: Props): ReactElement {
   const [accel, setAccel] = useState(vm?.accel ?? 'auto')
   const [diskInterface, setDiskInterface] = useState(vm?.diskInterface ?? 'usb')
   const [unattended, setUnattended] = useState<boolean>(vm?.unattended ?? (os === 'windows11-arm64'))
+  // Which image of sources\install.wim Setup applies. 6 is Windows 11 Pro on
+  // the official multi-edition ARM64 ISO; single-edition media only have 1.
+  const [imageIndex, setImageIndex] = useState<number>(vm?.imageIndex ?? 6)
   const [installed, setInstalled] = useState<boolean>(vm?.installed === true)
   const unattendUser = vm?.unattendUser ?? 'a64user'
   // Generated up front (not left blank) so the credentials shown in the form
@@ -101,6 +104,7 @@ export default function VmForm({ vm, onClose }: Props): ReactElement {
           accel,
           diskInterface,
           unattended,
+          imageIndex,
           unattendUser: unattendUser.trim() || 'a64user',
           unattendPassword,
           installed,
@@ -124,6 +128,7 @@ export default function VmForm({ vm, onClose }: Props): ReactElement {
           accel,
           diskInterface,
           unattended,
+          imageIndex,
           unattendUser: unattendUser.trim() || 'a64user',
           unattendPassword,
           installed: false,
@@ -365,6 +370,23 @@ export default function VmForm({ vm, onClose }: Props): ReactElement {
                 />
               </button>
             </div>
+            {unattended && (
+              <div className="mt-2 flex items-center gap-2 text-xs" style={{ color: 'var(--a64-muted)' }}>
+                <label className="shrink-0" htmlFor="vm-image-index">
+                  Edition (install.wim index)
+                </label>
+                <input
+                  id="vm-image-index"
+                  type="number"
+                  min={1}
+                  max={30}
+                  className="field-input w-20"
+                  value={imageIndex}
+                  onChange={(e) => setImageIndex(Math.max(1, Math.min(30, Number(e.target.value) || 6)))}
+                />
+                <span>6 = Windows 11 Pro on the official multi-edition ISO, 1 = a single-edition image.</span>
+              </div>
+            )}
             {unattended && (
               <p className="mt-1.5 text-xs" style={{ color: 'var(--a64-muted)' }}>
                 Account:{' '}

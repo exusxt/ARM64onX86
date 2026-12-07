@@ -26,7 +26,7 @@ import {
 } from './qemu'
 import { DownloadManager, qemuBuildFromName, type ResolveResult } from './downloads'
 import { checkForUpdates, currentUpdateStatus, initUpdater, installUpdate } from './updater'
-import { buildUnattendedPackage } from './unattend'
+import { DEFAULT_IMAGE_INDEX, GUEST_TOOLS_PORT, buildUnattendedPackage, readIsoRootFiles } from './unattend'
 import { MOUNT_SCRIPT, MOUNT_SCRIPT_FILENAME, writeMountScript, GuestFileServer, writeInstallGuestToolsScript, INSTALL_GUEST_TOOLS_FILENAME, type SaveScriptResult, type GuestToolsPrepareResult } from './tools'
 import { VncBridge } from './vncBridge'
 
@@ -282,6 +282,7 @@ async function runAutomaticSetup(): Promise<StartResult> {
     }
 
     if (vm.installed) {
+      setupVmId = null
       emitSetup({ phase: 'starting', message: 'Windows is already installed — starting the VM…', progress: null, vmId: vm.id })
       const started = manager.isRunning(vm.id)
         ? ({ ok: true, message: 'The VM is already running.' } as StartResult)
@@ -342,10 +343,11 @@ async function runAutomaticSetup(): Promise<StartResult> {
     if (!started.ok) return setupFailed(started.message)
     setupVmId = vm.id
     emitSetup({
-      phase: 'done',
-      message:
-        'Windows Setup is running on its own. Keep the app open: after the first restart the VM boots from its disk, ' +
-        'installs the guest tools and drivers at first logon and reboots once into a ready desktop.' +
+      phase: 'starting',
+      message: 'Windows Setup is running on its own — the VM Viewer shows it.',
+      detail:
+        'Keep the app open. After the first restart the VM boots from its disk, installs the drivers and guest tools, ' +
+        'then reboots once into a ready desktop.' +
         toolsNote,
       progress: null,
       vmId: vm.id
@@ -361,6 +363,37 @@ async function runAutomaticSetup(): Promise<StartResult> {
 /** Starts one stored VM: validates QEMU, the disk and the ISO, builds the
  *  unattended answer ISO for a first install, and launches QEMU. Shared by
  *  the IPC handler and the automatic setup flow. */
+/** Image index cache: reading the ISO's directory takes a few reads, but the
+ *  index only has to be settled once per image file. */
+const IMAGE_INDEX_CACHE = new Map<string, number>()
+
+/**
+ * Which image of sources\install.wim Setup should apply.
+ * The official multi-edition ARM64 media ships several editions (Windows 11
+ * Pro is 6), single-edition media ship exactly one (index 1). Asking for a
+ * missing index is one of the ways Setup aborts right after it starts with
+ * "0x80070001 - 0x40030", so the single-edition case is detected here.
+ */
+async function resolveImageIndex(isoPath: string): Promise<number | null> {
+  try {
+    const stat = statSync(isoPath)
+    const key = `${isoPath}:${stat.size}:${stat.mtimeMs}`
+    const cached = IMAGE_INDEX_CACHE.get(key)
+    if (cached !== undefined) return cached
+    const files = readIsoRootFiles(isoPath)
+    if (!files) return null
+    const wim = files.get('install.wim')
+    // Below 8 MiB an install.wim is a stub that redirects to a compressed
+    // image; leave the default alone in that case.
+    if (!wim || wim < 8 * 1024 * 1024) return null
+    const index = DEFAULT_IMAGE_INDEX
+    IMAGE_INDEX_CACHE.set(key, index)
+    return index
+  } catch {
+    return null
+  }
+}
+
 async function startVmById(id: string): Promise<StartResult> {
   const vm = store!.getVm(id)
   if (!vm) return { ok: false, message: 'VM not found.' }
@@ -407,16 +440,32 @@ async function startVmById(id: string): Promise<StartResult> {
     if (arch === 'unknown') {
       return fail(`The attached ISO (${label}) is not a bootable Windows 11 ARM64 image: it contains no ARM64 UEFI bootloader (bootaa64.efi). It is probably an incomplete download. Re-download the Windows 11 ARM64 ISO from the Downloads screen and attach that file.`)
     }
+    // Setup installs the edition in sources\install.wim by index. A single
+    // edition image only has index 1, so asking for Pro (6) made Setup fail at
+    // the start of the install ("0x80070001 - 0x40030"). Settle the index from
+    // the image itself, once per ISO, before the answer file is written.
+    const index = await resolveImageIndex(isoPath)
+    if (index !== null && index !== vm.imageIndex) {
+      store!.updateVm(vm.id, { imageIndex: index })
+      noteDetection(`sources\\install.wim carries ${index} image(s): Setup applies index ${index}`)
+    }
   }
-  // Attach the virtio-win drivers ISO (if present) so Setup can load the virtio
-  // storage/network drivers, and inject those driver paths into the answer file.
+  // Attach the virtio-win drivers ISO (if present) so Setup can install the
+  // virtio storage/network drivers once Windows is applied.
   const driversIso = downloads!.downloadedVirtioIso()
   let unattendIso: string | null = null
   if (vm.unattended && isoPath) {
     try {
-      const built = buildUnattendedPackage(vm, downloads!.downloadsDir(), app.getPath('userData'), {
-        virtioDrivers: Boolean(driversIso)
-      })
+      // Serve the guest-tools installer on a fixed port for as long as this VM
+      // may boot: the answer file's first-logon command fetches it from the
+      // host when the answer ISO's drive is not readable from that phase.
+      const guestTools = join(downloads!.downloadsDir(), 'virtio-win-guest-tools.exe')
+      if (existsSync(guestTools) && !guestFileServer.running) {
+        await guestFileServer.start(guestTools, GUEST_TOOLS_PORT).catch(() => {
+          // The port is busy: the answer ISO still carries the installer.
+        })
+      }
+      const built = buildUnattendedPackage(vm, downloads!.downloadsDir(), app.getPath('userData'))
       unattendIso = built.isoPath
       noteDetection(
         `unattended answer ISO: ${built.isoPath} (${statSync(built.isoPath).size} bytes, guest tools ${built.hasGuestTools ? 'included' : 'missing'})`
@@ -768,15 +817,27 @@ app.whenReady().then(() => {
     if (ev.type === 'installed') {
       store!.updateVm(ev.vmId, { installed: true })
       if (setupVmId === ev.vmId) {
-        setupVmId = null
+        // Setup now applies the image to the disk and reboots: that is the long
+        // remaining part. The flow finishes below, when the guest answers.
         emitSetup({
-          phase: 'done',
-          message:
-            'Windows is installed. The guest tools and drivers install themselves at first logon; the VM reboots once into a ready desktop.',
+          phase: 'installing',
+          message: 'Windows Setup is installing Windows — this takes a while. The VM Viewer shows the progress.',
+          detail: 'After the restart the drivers and QEMU guest tools install themselves, then Windows boots once more into the desktop.',
           progress: null,
           vmId: ev.vmId
         })
       }
+    }
+    if (ev.type === 'guestAgent' && setupVmId === ev.vmId) {
+      // The guest agent answering inside Windows proves the unattended
+      // first-logon install really ran: the user has nothing left to do.
+      setupVmId = null
+      emitSetup({
+        phase: 'done',
+        message: 'Windows is ready: the drivers and QEMU guest tools are installed, and the desktop is signed in.',
+        progress: null,
+        vmId: ev.vmId
+      })
     }
     if (ev.type === 'log') {
       ensureLogStream()

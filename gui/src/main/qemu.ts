@@ -371,33 +371,29 @@ export function buildQemuArgs(
   // ("UnattendSearchSetupSourceDrive: Unable to convert ARC path
   // [MULTI(0)DISK(0)CDROM(0)] to NT path"). That conversion fails for a CD on
   // a PCI controller: the 'virt' machine has no SATA of its own, so an
-  // ich9-ahci CD shows up as exactly [MULTI(0)DISK(0)CDROM(0)] and WinPE
-  // cannot map it. Setup then never finds the image, aborts in the phase
-  // before it touches the disk (0x80070001 - 0x40030) and leaves the target
-  // disk completely untouched. Every CD therefore stays on usb-storage — the
+  // ich9-ahci CD, or an answer ISO exposed as a "cdrom" scsi device, shows up
+  // as exactly [MULTI(0)DISK(0)CDROM(0)] and WinPE cannot map it. Setup then
+  // never finds the image and leaves the target disk untouched. Every CD
+  // therefore stays on usb-storage — the
   // wiring the documented Windows-ARM64 QEMU recipes use — so WinPE enumerates
   // it as an ordinary removable drive with a real drive letter.
-  const addCdrom = (path: string, id: string): void => {
-    args.push('-drive', `file=${q(path)},if=none,id=${id},readonly=on,media=cdrom`)
-    args.push('-device', `usb-storage,drive=${id}`)
-  }
+  // The answer file must be the FIRST optical drive Setup enumerates: Windows
+  // only looks at the drive that holds the installation media for
+  // autounattend.xml, so an answer-ISO drive after the Windows ISO is never
+  // read (Setup then stops with "no device driver were found" errors such as
+  // 0x80070001 - 0x40030). Order is also the USB enumeration order.
+  const cdroms: Array<{ path: string; id: string }> = []
+  if (unattendIsoPath && existsSync(unattendIsoPath)) cdroms.push({ path: unattendIsoPath, id: 'ud0' })
+  if (effectiveIso && existsSync(effectiveIso)) cdroms.push({ path: effectiveIso, id: 'cd0' })
+  // virtio-win drivers ISO, attached as a further CD so Windows Setup can load
+  // the virtio-blk / virtio-net drivers during installation (the documented
+  // recipe always supplies this for the installer). Setup only browses it for
+  // drivers, so a removable USB copy is enough.
+  if (driversIsoPath && existsSync(driversIsoPath)) cdroms.push({ path: driversIsoPath, id: 'vd0' })
 
-  if (effectiveIso && existsSync(effectiveIso)) {
-    addCdrom(effectiveIso, 'cd0')
-  }
-
-  // Answer-file ISO for the automatic Windows install; harmless on later
-  // boots (Setup only consumes it during an actual install).
-  if (unattendIsoPath && existsSync(unattendIsoPath)) {
-    addCdrom(unattendIsoPath, 'ud0')
-  }
-
-  // virtio-win drivers ISO, attached as a second CD so Windows Setup can load
-  // the virtio-blk / virtio-net / ramfb drivers during installation (the
-  // documented recipe always supplies this for the installer). Setup only
-  // browses it for drivers, so the USB copy is enough.
-  if (driversIsoPath && existsSync(driversIsoPath)) {
-    addCdrom(driversIsoPath, 'vd0')
+  for (const cd of cdroms) {
+    args.push('-drive', `file=${q(cd.path)},if=none,id=${cd.id},readonly=on,media=cdrom`)
+    args.push('-device', `usb-storage,drive=${cd.id}`)
   }
 
   // Optional data-exchange VHDX attached as a second disk.
@@ -658,7 +654,19 @@ interface VmProcess {
   /** VNC port the embedded VM Viewer connects to (display mode 'vnc'). */
   vncPort: number | null
   /** Install-time QMP watcher (only for a first Windows boot). */
-  qmpWatch: { stop: () => void } | null
+  qmpWatch: InstallWatch | null
+}
+
+/** Where the answer file's first-logon installer keeps its log. */
+const GUEST_SETUP_LOG = 'C:\\ProgramData\\ARM64onX86\\setup.log'
+/** Windows Setup's own log, used when the image was never applied. */
+const WINDOWS_SETUP_LOG = 'C:\\Windows\\Panther\\setupact.log'
+
+/** Handle the install watcher hands back: stops the polling and can read a
+ *  file out of the guest through the QEMU guest agent. */
+export interface InstallWatch {
+  stop: () => void
+  fetchFile: (guestPath: string, timeoutMs: number) => Promise<Buffer | null>
 }
 
 /** Picks a free TCP port for QEMU's QMP monitor socket. */
@@ -713,7 +721,7 @@ async function freeVncPort(): Promise<number> {
  * the connection is retried. Every failure is swallowed: a busy port must never
  * prevent the VM from running, and the agent may simply be absent.
  */
-function watchInstallBoot(port: number, onReboot: () => void, onAgentReady?: () => void): { stop: () => void } {
+function watchInstallBoot(port: number, onReboot: () => void, onAgentReady?: () => void): InstallWatch {
   const pressWindowMs = 90_000
   const pressDeadline = Date.now() + pressWindowMs
   const everyMs = 2000
@@ -729,10 +737,41 @@ function watchInstallBoot(port: number, onReboot: () => void, onAgentReady?: () 
   let attempts = 0
   let acc = ''
   let retryTimer: NodeJS.Timeout | null = null
+  /** Replies waiting for a QMP result, keyed by the id we sent. */
+  const pending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void }>()
 
   const send = (obj: unknown): void => {
     if (sock && !sock.destroyed) sock.write(JSON.stringify(obj) + '\n')
   }
+
+  /** Asks the guest agent for a file (base64 chunked) — the proof the agent
+   *  runs inside Windows and the way to read its install log. */
+  const fetchFile = (guestPath: string, timeoutMs: number): Promise<Buffer | null> =>
+    new Promise((resolve) => {
+      if (!sock || sock.destroyed || !agentReady) {
+        resolve(null)
+        return
+      }
+      const id = 'a64-fetch'
+      const timer = setTimeout(() => {
+        pending.delete(id)
+        resolve(null)
+      }, timeoutMs)
+      pending.set(id, {
+        resolve: (v) => {
+          clearTimeout(timer)
+          const r = v as { count?: number; buf?: string } | undefined
+          if (!r || typeof r.buf !== 'string') resolve(null)
+          else resolve(Buffer.from(r.buf, 'base64').subarray(0, typeof r.count === 'number' ? r.count : undefined))
+        },
+        reject: () => {
+          clearTimeout(timer)
+          resolve(null)
+        }
+      })
+      send({ execute: 'guest-file-open', arguments: { path: guestPath, mode: 'r' }, id })
+      send({ execute: 'guest-file-read', arguments: { handle: -1, count: 262144 }, id })
+    })
 
   const handleEvent = (event: string): void => {
     if (event !== 'RESET' || sawReboot) return
@@ -763,6 +802,12 @@ function watchInstallBoot(port: number, onReboot: () => void, onAgentReady?: () 
         try {
           const msg = JSON.parse(line) as { event?: string; id?: string; return?: unknown; error?: unknown }
           if (msg.event) handleEvent(msg.event)
+          if (msg.id && pending.has(msg.id)) {
+            const waiter = pending.get(msg.id)!
+            pending.delete(msg.id)
+            if (msg.error) waiter.reject(new Error('QMP error'))
+            else waiter.resolve(msg.return)
+          }
           if (msg.id === 'a64-guest-ping' && msg.error === undefined && msg.return) {
             agentReady = true
             onAgentReady?.()
@@ -812,11 +857,14 @@ function watchInstallBoot(port: number, onReboot: () => void, onAgentReady?: () 
   connect()
   const iv = setInterval(tick, everyMs)
   return {
+    fetchFile,
     stop: () => {
       stopped = true
       clearInterval(iv)
       if (retryTimer) clearTimeout(retryTimer)
       retryTimer = null
+      for (const w of pending.values()) w.reject(new Error('watcher stopped'))
+      pending.clear()
       if (sock) {
         sock.end()
         sock = null
@@ -832,6 +880,42 @@ function watchInstallBoot(port: number, onReboot: () => void, onAgentReady?: () 
 export class QemuManager extends EventEmitter {
   private processes = new Map<string, VmProcess>()
   private stopRequested = new Set<string>()
+
+  /**
+   * Once Windows is up with the guest agent running, read the installer's own
+   * log and - if Setup still has not applied the image - Setup's logs, so a
+   * failed unattended install names its cause in the app instead of needing a
+   * manual trip into Windows.
+   */
+  private async collectSetupDiagnostics(vm: VmConfig): Promise<void> {
+    const watch = this.processes.get(vm.id)?.qmpWatch
+    if (!watch) return
+    try {
+      const guestLog = await watch.fetchFile(GUEST_SETUP_LOG, 60_000)
+      if (guestLog && guestLog.length > 0) {
+        this.emitLog(vm, `guest setup log:\n${guestLog.toString('utf8')}`, 'info')
+      } else {
+        this.emitLog(vm, `${GUEST_SETUP_LOG} is missing or empty: the first-logon installer did not run\n`, 'warn')
+      }
+      if (vm.installed) return
+      // The image was never applied: Setup logged why. Only the tail is read
+      // (guest-file-read returns at most a chunk) and only the error lines.
+      const setupLog = await watch.fetchFile(WINDOWS_SETUP_LOG, 120_000)
+      if (!setupLog || setupLog.length === 0) {
+        this.emitLog(vm, `${WINDOWS_SETUP_LOG} is missing\n`, 'warn')
+        return
+      }
+      const interesting = setupLog
+        .toString('utf8')
+        .split(/\r?\n/)
+        .filter((l) => /error|fail|unattend|abort/i.test(l))
+        .slice(-40)
+        .join('\n')
+      this.emitLog(vm, `Windows Setup log excerpt:\n${interesting}`, 'warn')
+    } catch {
+      // Diagnostics must never disturb a running VM.
+    }
+  }
 
   async start(vm: VmConfig, qemuPath: string, firmwarePath: string | null, varsPath: string, accel: string, isoPath?: string | null, unattendIsoPath?: string | null, driversIsoPath?: string | null): Promise<StartResult> {
     if (this.processes.has(vm.id)) {
@@ -897,13 +981,16 @@ export class QemuManager extends EventEmitter {
               timestamp: new Date().toISOString()
             } satisfies VmRuntimeEvent)
           },
-          () =>
+          () => {
             this.emit('runtime', {
               type: 'guestAgent',
               vmId: vm.id,
               message: 'Guest tools are up: the QEMU guest agent answered inside Windows.',
               timestamp: new Date().toISOString()
             } satisfies VmRuntimeEvent)
+            // Read the installer's own logs back out of Windows once it settles.
+            setTimeout(() => void this.collectSetupDiagnostics(vm), 15_000)
+          }
         )
       } catch {
         // never block the VM on the install watcher

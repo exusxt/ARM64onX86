@@ -42,6 +42,12 @@ What is still missing is tracked in [docs/REMAINING.md](docs/REMAINING.md).
 2. The console opens **inside the app window**. Windows Setup partitions the disk
    and installs Windows **Pro** (generic key, unactivated) with a local account —
    nothing has to be typed.
+   - The answer ISO is attached as the VM's **first** optical drive: Setup only
+     reads `autounattend.xml` from the drive that carries the installation media.
+   - Which edition gets installed is read from the image itself (Windows 11 Pro
+     is image 6 on Microsoft's multi-edition ARM64 ISO, single-edition images
+     only have 1). It is shown as *Edition (install.wim index)* in the VM
+     settings; a wrong index makes Setup stop with `0x80070001 - 0x40030`.
 3. When Setup restarts after applying the image, the app switches the machine to
    boot from its virtual disk and records that VM as *installed*, so later boots
    go straight to Windows.
@@ -53,6 +59,12 @@ What is still missing is tracked in [docs/REMAINING.md](docs/REMAINING.md).
    - Before reusing an existing install, setup checks the installed QEMU build
      and the downloaded tools against what upstream publishes and updates them
      if they are out of date.
+   - The guest tools installer is served by the app itself
+     (`http://10.0.2.2:49731/`) and is also carried on the answer ISO, so the
+     first-logon script has two independent sources.
+   - Once the guest agent answers, the app copies `setup.log` out of Windows
+     (and, if the image was never applied, an excerpt of Windows Setup's own
+     log) into its log file, so a failed install says why it failed.
 
 The same steps still work one at a time from **Downloads** and **Virtual Machines →
 New VM** if you prefer to drive them yourself. New VMs use the **USB** disk
@@ -75,6 +87,8 @@ paints it on a canvas in the **Viewer** screen.
   with the guest. Press **Esc** or the on-screen *Exit fullscreen* button to
   come back; pointer input stays aligned with the guest in fullscreen.
 - Closing the Viewer does not stop the VM; the console reconnects when reopened.
+- The app window itself is frameless: drag it by the title bar, double-click the
+  title bar to maximise, and use the three buttons top right.
 
 Choose another display mode (GTK/SDL) in the VM settings to get a separate QEMU
 window instead.

@@ -78,6 +78,12 @@ export interface VmConfig {
   unattendUser: string
   unattendPassword: string
   /**
+   * Which image inside sources\install.wim Setup applies, as shown by
+   * "dism /Get-ImageInfo". The official multi-edition ARM64 ISO has Windows 11
+   * Pro at 6; a single-edition image is 1. Empty means "use the default".
+   */
+  imageIndex?: number
+  /**
    * True once Windows Setup has rebooted at least once (or the user marked the
    * VM manually): from then on QEMU boots from the virtual disk instead of the
    * install ISO, which is what turns "install" into a normal boot.
@@ -173,7 +179,9 @@ export interface VmRuntimeEvent {
   timestamp?: string
 }
 
-/** Steps of the one-click "set everything up and install Windows" flow. */
+/** Steps of the one-click "set everything up and install Windows" flow.
+ *  'installing' covers the long part: Setup partitions the disk, applies the
+ *  image, restarts, and the first logon installs the drivers and guest tools. */
 export type SetupPhase =
   | 'idle'
   | 'checking'
@@ -182,6 +190,7 @@ export type SetupPhase =
   | 'vm'
   | 'tools'
   | 'starting'
+  | 'installing'
   | 'done'
   | 'error'
 

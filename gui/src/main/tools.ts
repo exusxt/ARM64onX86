@@ -184,6 +184,12 @@ export class GuestFileServer {
   private server: Server | null = null
   private port = 0
 
+  /** Port the server listens on (0 while it is not running). Fixed ports are
+   *  preferred so the answer file can embed the URL it serves at. */
+  get listenPort(): number {
+    return this.port
+  }
+
   get running(): boolean {
     return this.server !== null
   }
@@ -197,7 +203,9 @@ export class GuestFileServer {
     return this.port > 0 ? `http://10.0.2.2:${this.port}/virtio-win-guest-tools.exe` : ''
   }
 
-  start(filePath: string): Promise<void> {
+  /** Starts serving `filePath`. Pass `port` to bind a stable port (the guest
+   *  tools installer URL is baked into the answer file at build time). */
+  start(filePath: string, port = 0): Promise<void> {
     return new Promise((resolve, reject) => {
       if (this.server) {
         resolve()
@@ -220,8 +228,8 @@ export class GuestFileServer {
           res.writeHead(404).end()
         }
       })
-      server.on('error', reject)
-      server.listen(0, '127.0.0.1', () => {
+      server.once('error', reject)
+      server.listen(port, '127.0.0.1', () => {
         const addr = server.address()
         if (addr && typeof addr === 'object') this.port = addr.port
         this.server = server
