@@ -85,6 +85,7 @@ function answerFile(vm: VmConfig, virtioDrivers: boolean): string {
         </ProductKey>
       </UserData>
       <DiskConfiguration>
+        <WillShowUI>OnError</WillShowUI>
         <Disk wcm:action="add">
           <DiskID>0</DiskID>
           <WillWipeDisk>true</WillWipeDisk>
@@ -112,12 +113,11 @@ function answerFile(vm: VmConfig, virtioDrivers: boolean): string {
               <Format>FAT32</Format>
               <Label>System</Label>
             </ModifyPartition>
+            <!-- The MSR is deliberately absent: it has no partition ID, and a
+                 ModifyPartition entry for it made Setup abort at the partition
+                 stage with 0x80070001 - 0x40030. -->
             <ModifyPartition wcm:action="add">
               <Order>2</Order>
-              <PartitionID>2</PartitionID>
-            </ModifyPartition>
-            <ModifyPartition wcm:action="add">
-              <Order>3</Order>
               <PartitionID>3</PartitionID>
               <Format>NTFS</Format>
               <Label>Windows</Label>
