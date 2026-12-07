@@ -949,11 +949,18 @@ export class QemuManager extends EventEmitter {
     // over a loopback VNC server. buildQemuArgs leaves the -display entry the
     // user chose; override it here so 'vnc' never opens a host window. QEMU
     // binds 5900+display, so pass the display number, not the raw port.
+    //
+    // 'lossless' keeps the console free of lossy artefacts and, more importantly,
+    // keeps the dirty rectangles usable ('non-adaptive' asks for the guest's
+    // damage map instead of a heuristic diff), which is where most of the speed
+    // comes from: a text-mode repaint then travels as a few thin regions instead
+    // of a mostly-unchanged full frame. Compression stays raw, because that is
+    // the only encoding the Viewer decodes.
     let vncPort: number | null = null
     if (vm.display === 'vnc') {
       try {
         vncPort = await freeVncPort()
-        args.push('-display', `vnc=127.0.0.1:${vncPort - 5900}`)
+        args.push('-display', `vnc=127.0.0.1:${vncPort - 5900},lossless=on,non-adaptive=on`)
       } catch {
         vncPort = null
       }

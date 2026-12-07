@@ -7,7 +7,6 @@ import { useApp } from '../state'
 interface CanvasState {
   width: number
   height: number
-  stride: number
   image: ImageData
 }
 
@@ -121,31 +120,26 @@ function VncCanvas({ vmId }: { vmId: string }): ReactElement {
       if (!canvas) return
       let st = stateRef.current
       // (Re)create the backing store when the framebuffer size changes, but
-      // still paint this very frame — the old code skipped it and left the
+      // still paint this very frame - the old code skipped it and left the
       // canvas blank until the next (possibly much later) rectangle arrived.
       if (!st || st.width !== frame.width || st.height !== frame.height) {
-        st = { width: frame.width, height: frame.height, stride: frame.width, image: new ImageData(frame.width, frame.height) }
+        st = { width: frame.width, height: frame.height, image: new ImageData(frame.width, frame.height) }
         stateRef.current = st
         canvas.width = frame.width
         canvas.height = frame.height
-        setStatus((s) => (s.width === frame.width && s.height === frame.height ? s : { ...s, width: frame.width, height: frame.height }))
+        setStatus((s) =>
+          s.width === frame.width && s.height === frame.height ? s : { ...s, width: frame.width, height: frame.height }
+        )
       }
+      // Rectangles arrive as RGBA bytes, already in the canvas's colour order:
+      // each scanline is copied straight into the ImageData, no per-pixel work.
       const data = st.image.data
-      for (const r of frame.rects) {
-        const src = r.data
-        for (let yy = 0; yy < r.h; yy++) {
-          let dst = ((r.y + yy) * st.width + r.x) * 4
-          let s = yy * r.w * 4
-          const end = s + r.w * 4
-          // The guest sends B,G,R,X; a canvas ImageData is R,G,B,A.
-          while (s < end) {
-            data[dst] = src[s + 2]
-            data[dst + 1] = src[s + 1]
-            data[dst + 2] = src[s]
-            data[dst + 3] = 255
-            dst += 4
-            s += 4
-          }
+      for (const rect of frame.rects) {
+        const rgba = rect.data
+        if (rgba.length !== rect.w * rect.h * 4) continue
+        for (let yy = 0; yy < rect.h; yy++) {
+          const row = yy * rect.w * 4
+          data.set(rgba.subarray(row, row + rect.w * 4), ((rect.y + yy) * st.width + rect.x) * 4)
         }
       }
       const ctx = canvas.getContext('2d')

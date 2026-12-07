@@ -142,16 +142,16 @@ export interface RunningVm {
 }
 
 /** A dirty-rectangle framebuffer update pushed from main to the renderer so the
- * VM Viewer can paint it onto a canvas. `rects` are pixel data in BGRA order
- * (PixelFormat 32bpp), one Uint8Array per rectangle, scanned left-to-right,
- * top-to-bottom, `w * h * 4` bytes each. */
+ * VM Viewer can paint it onto a canvas. Rectangles carry RGBA pixels (what
+ * `ImageData` expects, alpha is always 255), already converted from the guest's
+ * B,G,R,X order in the main process. */
 export interface VncFrame {
   vmId: string
   width: number
   height: number
-  /** Full-width scanline stride in pixels (QEMU may pad). Data rows after the
-   *  first are offset by `stridePixels * 4` bytes. */
+  /** Full-width scanline stride in pixels (QEMU may pad). */
   stride: number
+  /** `data` is w * h * 4 bytes of RGBA per rectangle. */
   rects: Array<{ x: number; y: number; w: number; h: number; data: Uint8Array }>
 }
 

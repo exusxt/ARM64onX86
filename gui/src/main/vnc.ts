@@ -19,6 +19,7 @@
 
 import net from 'node:net'
 import type { VncFrame, VncInput, VncStatus } from '../shared/types'
+import { packRects } from '../shared/frameCodec'
 
 const ENCODING_RAW = 0
 /** Pseudo-encoding QEMU sends when the guest resolution changes. */
@@ -35,9 +36,11 @@ export class VncSession {
   private stridePixels = 0
   private surface: Buffer | null = null
   private dirty: Array<{ x: number; y: number; w: number; h: number }> = []
+  /** RGBA conversion buffers handed to the renderer, pooled per rectangle size. */
+  private readonly pool = new Map<string, Buffer>()
   private pushTimer: NodeJS.Timeout | null = null
   private retryTimer: NodeJS.Timeout | null = null
-  private readonly PUSH_MS = 66 // ~15 fps for the embedded console
+  private readonly PUSH_MS = 33 // up to ~30 fps; frames are compressed, not raw
   private attempts = 0
   private readonly MAX_ATTEMPTS = 60
   private disposed = false
@@ -440,24 +443,133 @@ export class VncSession {
     }, this.PUSH_MS)
   }
 
+  /**
+   * Converts the dirty rectangles to RGBA and hands them to the renderer.
+   *
+   * QEMU sends B,G,R,X. The colour conversion used to happen per pixel in the
+   * renderer; it is cheaper here, on native buffers, and the canvas then only
+   * copies scanlines. Neighbouring rectangles are merged first, so a repaint
+   * arriving as dozens of thin blits travels as a few boxes.
+   */
   private pushFrame(): void {
     if (!this.surface || !this.dirty.length || !this.onFrame) return
-    const rects = this.dirty.map((r) => {
-      const data = Buffer.alloc(r.w * r.h * 4)
-      for (let yy = 0; yy < r.h; yy++) {
-        const srcOff = (r.y + yy) * this.stridePixels * 4 + r.x * 4
-        this.surface!.copy(data, yy * r.w * 4, srcOff, srcOff + r.w * 4)
-      }
-      return { x: r.x, y: r.y, w: r.w, h: r.h, data: new Uint8Array(data) }
-    })
+    const merged = mergeRects(this.dirty, this.width, this.height)
     this.dirty = []
-    const frame: VncFrame = {
-      vmId: this.vmId,
-      width: this.width,
-      height: this.height,
-      stride: this.stridePixels,
-      rects
-    }
-    this.onFrame(frame)
+    const rects = packRects(merged.map((r) => ({ ...r, rgba: this.rgbaFrom(r) })))
+    this.onFrame({ vmId: this.vmId, width: this.width, height: this.height, stride: this.stridePixels, rects })
   }
+
+  /** Copies one rectangle out of the BGRX surface, reordered to RGBA. */
+  private rgbaFrom(r: { x: number; y: number; w: number; h: number }): Buffer {
+    const key = r.w * 100000 + r.h
+    let out = this.pool.get(String(key))
+    if (!out) {
+      out = Buffer.alloc(r.w * r.h * 4, 255)
+      this.pool.set(String(key), out)
+    }
+    const surface = this.surface!
+    let dst = 0
+    for (let yy = 0; yy < r.h; yy++) {
+      let src = (r.y + yy) * this.stridePixels * 4 + r.x * 4
+      const endRow = src + r.w * 4
+      while (src < endRow) {
+        out[dst] = surface[src + 2]
+        out[dst + 1] = surface[src + 1]
+        out[dst + 2] = surface[src]
+        dst += 4
+        src += 4
+      }
+    }
+    return out
+  }
+}
+
+/** Pixels of slack added around each rectangle before merging. */
+const PAD = 2
+
+/**
+ * Coalesces dirty rectangles before they are compressed.
+ *
+ * A repaint usually arrives as many narrow rectangles (text lines, a window rim,
+ * caret and cursor blits), and every rectangle costs its own compressed payload.
+ * Rectangles are therefore padded a little so neighbours touch, and touching
+ * boxes are unioned while the merged area stays close to the sum of the parts.
+ * When the result barely saves anything, the frame's bounding box is cheaper:
+ * zlib spends almost nothing on pixels that did not change.
+ */
+export function mergeRects(
+  rects: Array<{ x: number; y: number; w: number; h: number }>,
+  maxWidth: number,
+  maxHeight: number,
+  /** How much larger a merge may become than the parts it replaces. */
+  slack = 8
+): Array<{ x: number; y: number; w: number; h: number }> {
+  type Rect = { x: number; y: number; w: number; h: number }
+  const area = (r: Rect): number => r.w * r.h
+  // Text-mode repaints arrive line by line, far apart: expanding every box by a
+  // couple of pixels lets neighbours touch, which is what makes merging work for
+  // tall frames in the first place.
+  const work: Rect[] = rects
+    .filter((r) => r.w > 0 && r.h > 0)
+    .map((r) => ({
+      x: Math.max(0, r.x - PAD),
+      y: Math.max(0, r.y - PAD),
+      w: r.w + PAD * 2,
+      h: r.h + PAD * 2
+    }))
+    .sort((a, b) => area(b) - area(a))
+  const kept: Rect[] = []
+  for (const r of work) {
+    let target: Rect | null = null
+    for (const m of kept) {
+      const near = !(r.x > m.x + m.w || r.x + r.w < m.x || r.y > m.y + m.h || r.y + r.h < m.y)
+      if (!near) continue
+      const x = Math.min(r.x, m.x)
+      const y = Math.min(r.y, m.y)
+      const w = Math.min(maxWidth, Math.max(r.x + r.w, m.x + m.w)) - x
+      const h = Math.min(maxHeight, Math.max(r.y + r.h, m.y + m.h)) - y
+      if (w * h <= (area(r) + area(m)) * slack) {
+        m.x = x
+        m.y = y
+        m.w = w
+        m.h = h
+        target = m
+        break
+      }
+    }
+    if (!target) kept.push(r)
+  }
+
+  // The padded boxes always consume more area than the pixels that changed.
+  // When that is a lot, send the frame's bounding box instead: zlib costs almost
+  // nothing for pixels that did not change and repeating a colour, while dozens
+  // of padded, compressed rectangles were measurably the same size or larger.
+  if (kept.length > 1) {
+    const total = kept.reduce((a, r) => a + area(r), 0)
+    const union = unionOf(kept, maxWidth, maxHeight)
+    if (total > area(union) * 0.6) return [union]
+  }
+  // Undo the padding and clamp to the frame.
+  return kept
+    .map((r) => {
+      const x = Math.min(r.x, maxWidth - 1)
+      const y = Math.min(r.y, maxHeight - 1)
+      const x2 = Math.min(r.x + r.w, maxWidth)
+      const y2 = Math.min(r.y + r.h, maxHeight)
+      return { x, y, w: Math.max(1, x2 - x), h: Math.max(1, y2 - y) }
+    })
+    .filter((r) => r.w > 0 && r.h > 0)
+}
+
+/** Smallest box that covers all rectangles. */
+function unionOf(
+  rects: Array<{ x: number; y: number; w: number; h: number }>,
+  maxWidth: number,
+  maxHeight: number
+): { x: number; y: number; w: number; h: number } {
+  const x = Math.min(...rects.map((r) => r.x))
+  const y = Math.min(...rects.map((r) => r.y))
+  const x2 = Math.min(maxWidth, Math.max(...rects.map((r) => r.x + r.w)))
+  const y2 = Math.min(maxHeight, Math.max(...rects.map((r) => r.y + r.h)))
+  return { x, y, w: Math.max(1, x2 - x), h: Math.max(1, y2 - y) }
 }

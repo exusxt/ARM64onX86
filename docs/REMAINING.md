@@ -61,8 +61,14 @@ moved again. The list below is what is still open.
 
 ### P2 - polish
 
-6. **Console performance.** Raw encoding is ~1.9 MB per full frame; add
-   `zrle`/`tight` decoding and skip unchanged frames.
+6. **Console performance.** The colour conversion now happens once in the main
+   process (the renderer only copies scanlines) and QEMU is asked for lossless,
+   non-adaptive dirty rectangles. A full-frame repaint is still ~8 MB of
+   `raw` pixels per frame because `zlib`/`zrle` decoding is not implemented; zlib
+   is available in the main process, so the payload could be compressed there
+   and inflated in the renderer with a bundled inflater (`node:zlib` does not
+   exist in the renderer; bundling one, e.g. `fflate`, or moving the canvas
+   into the main process, is the way).
 7. **Console features.** No clipboard, zoom/fit toggle, reconnect backoff UI,
    multi-monitor or cursor shape handling.
 8. **Answer-file coverage.** Only the regional/account pages already listed are
