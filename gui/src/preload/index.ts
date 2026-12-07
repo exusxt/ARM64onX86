@@ -15,6 +15,8 @@ const api = {
   detectQemu: (): Promise<HostInfo> => ipcRenderer.invoke('qemu:detect'),
 
   // Windows hypervisor platform (optional Windows feature).
+  /** Installs a WHPX-enabled QEMU (fresh download or a file the user picks). */
+  whpxQemuBuild: (source: 'download' | 'file'): Promise<WhpxResult> => ipcRenderer.invoke('whpx:qemuBuild', source),
   whpxInstall: (): Promise<WhpxResult> => ipcRenderer.invoke('whpx:install'),
   whpxUninstall: (): Promise<WhpxResult> => ipcRenderer.invoke('whpx:uninstall'),
 

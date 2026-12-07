@@ -11,7 +11,7 @@ import { cpus, totalmem } from 'node:os'
 import net from 'node:net'
 import type { AccelMode, AppConfig, HostInfo, RunningVm, StartResult, VmConfig, VmRuntimeEvent } from '../shared/types'
 import { ACCEL_TCG, EDK2_FIRMWARE, QEMU_BINARY, QEMU_IMG } from './qemuConsts'
-import { getWhpxState } from './whpx'
+import { findWhpxBuild, getWhpxState } from './whpx'
 
 export interface QemuDetection {
   qemuPath: string | null
@@ -247,23 +247,16 @@ export async function detectQemu(customPath: string | null): Promise<QemuDetecti
   return fallback ?? { qemuPath: null, qemuImgPath: null, qemuVersion: null, firmwarePath: null }
 }
 
-/** True when this QEMU binary can actually use WHPX. The Windows APIs being
- *  present is not enough: a build compiled without WHPX rejects '-accel whpx'
- *  at startup, so the Dashboard must not promise hardware acceleration for it. */
-export async function whpxAvailable(qemuPath: string | null): Promise<boolean> {
-  if (process.platform !== 'win32') return false
-  if (!existsSync('C:\\Windows\\System32\\WinHvPlatform.dll') || !existsSync('C:\\Windows\\System32\\WinHvEmulation.dll')) {
-    return false
-  }
-  if (!qemuPath) return true
-  const out = await runForOutput(qemuPath, ['-accel', 'help'], 6000)
-  // A probe that fails for an unrelated reason keeps the optimistic answer.
-  if (out === null) return true
-  return /\bwhpx\b/i.test(out)
+/** Where installers found next to an installed QEMU are looked for. */
+function installerDirs(qemuPath: string | null, downloadDir: string | null): string[] {
+  const dirs: string[] = []
+  if (qemuPath) dirs.push(dirname(qemuPath))
+  if (downloadDir) dirs.push(downloadDir)
+  return dirs
 }
 
 /** Gathers host capability info shown on the Dashboard. */
-export async function gatherHostInfo(config: AppConfig): Promise<HostInfo> {
+export async function gatherHostInfo(config: AppConfig, downloadDir: string | null = null): Promise<HostInfo> {
   const d = await detectQemu(config.qemuPath)
   const cpuModel = cpus()[0]?.model ?? null
   const totalRamMb = Math.round(totalmem() / (1024 * 1024))
@@ -272,8 +265,11 @@ export async function gatherHostInfo(config: AppConfig): Promise<HostInfo> {
     qemuPath: d.qemuPath,
     qemuVersion: d.qemuVersion,
     firmwarePath: d.firmwarePath,
-    whpxAvailable: await whpxAvailable(d.qemuPath),
-    whpx: await getWhpxState(),
+    whpx: await getWhpxState(
+      d.qemuPath,
+      findWhpxBuild(installerDirs(d.qemuPath, downloadDir), downloadDir ? downloadDir + '\\whpx-builds.json' : null).path ??
+        config.whpxBuild
+    ),
     cpuName: cpuModel,
     cpuCount: cpus().length,
     totalRamMb

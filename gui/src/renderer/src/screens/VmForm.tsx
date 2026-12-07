@@ -10,6 +10,7 @@ import {
 } from '../../../shared/types'
 import { Modal } from '../components/Ui'
 import { useApp } from '../state'
+import { accelLabel } from '../shared/accel'
 
 const DISK_SIZES = [32, 64, 100, 128, 256]
 
@@ -323,6 +324,10 @@ export default function VmForm({ vm, onClose }: Props): ReactElement {
               </option>
             ))}
           </select>
+          <p className="mt-1 text-xs" style={{ color: 'var(--a64-muted)' }}>
+            This VM will run under {accelLabel(accel, config?.whpxEnabled ?? false)}
+            {accel === 'auto' ? ' (change the switch in Settings)' : ''}.
+          </p>
         </div>
         <div>
           <label className="field-label">Disk interface</label>

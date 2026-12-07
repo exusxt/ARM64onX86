@@ -37,9 +37,9 @@ export const NET_LABELS: Record<NetMode, string> = {
 export type AccelMode = 'auto' | 'tcg' | 'whpx'
 
 export const ACCEL_LABELS: Record<AccelMode, string> = {
-  auto: 'Auto (TCG, multi-threaded)',
-  tcg: 'TCG (single thread)',
-  whpx: 'WHPX (may not work for ARM64)'
+  auto: 'Auto (follows the WHPX switch in Settings)',
+  tcg: 'TCG (multi-threaded emulation)',
+  whpx: 'WHPX (needs the Windows feature and a WHPX QEMU build)'
 }
 
 /** How the virtual disk is attached to the guest. virtio is fast but needs
@@ -93,20 +93,25 @@ export interface VmConfig {
 }
 
 /**
- * Windows hypervisor platform: the optional feature QEMU needs for
- * '-accel whpx'. It can be enabled or disabled from the Dashboard, which needs
- * administrator rights and a restart of Windows.
+ * Windows hypervisor platform: the optional Windows feature QEMU needs for
+ * '-accel whpx'. Enabling it needs administrator rights and a restart, and the
+ * QEMU build has to support it as well - every Windows ships the API DLLs, so
+ * their presence says nothing about the feature.
  */
 export interface WhpxState {
-  /** The optional feature is enabled (or Windows reports no opinion). */
+  /** The optional feature is enabled. Only DISM knows; see `managed`. */
   featureEnabled: boolean
-  /** True when Windows itself answered, false when the state is inferred. */
+  /** True when Windows itself answered, false when the state is unknown. */
   managed: boolean
-  /** WinHvPlatform.dll and WinHvEmulation.dll exist. */
+  /** WinHvPlatform.dll and WinHvEmulation.dll exist (they always do). */
   dllsPresent: boolean
-  /** This app runs elevated and can therefore change the feature. */
+  /** This app runs elevated and can therefore see and change the feature. */
   elevated: boolean
-  /** Why the state is approximate, when it is. */
+  /** The installed QEMU binary was built with WHPX support. */
+  qemuSupportsWhpx: boolean
+  /** An installer that carries a WHPX-enabled QEMU is downloaded already. */
+  whpxBuildDownloaded: boolean
+  /** Why the state is not authoritative, when it is not. */
   note?: string
 }
 
@@ -123,8 +128,7 @@ export interface HostInfo {
   qemuPath: string | null
   qemuVersion: string | null
   firmwarePath: string | null
-  whpxAvailable: boolean
-  /** Detail for the WHPX control on the Dashboard. */
+  /** Detail for the WHPX controls on the Dashboard. */
   whpx: WhpxState
   cpuName: string | null
   cpuCount: number
@@ -253,6 +257,11 @@ export interface AppConfig {
    *  automatic acceleration. Off by default: WHPX cannot virtualise an ARM64
    *  guest on an x86 host, so TCG stays the working choice unless asked. */
   whpxEnabled: boolean
+  /** Path of a QEMU installer built with WHPX, once one is known or downloaded. */
+  whpxBuild: string | null
+  /** Fingerprint of the installed QEMU that last reported no WHPX support, so a
+   *  replaced binary is re-checked instead of remembered as unsupported. */
+  qemuWhpxUnsupported: string | null
 }
 
 /** A downloadable resource shown on the Downloads screen. */

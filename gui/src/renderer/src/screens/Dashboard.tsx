@@ -28,6 +28,7 @@ export default function Dashboard(): ReactElement {
   const whpxInUse = config?.whpxEnabled === true
   function startSetup(whpxEnabled: boolean): void {
     setAccelPrompt(false)
+    // The choice is the setup's, not the saved one: TCG must really mean TCG.
     void runSetup({ whpxEnabled })
   }
   function askAcceleration(): void {
@@ -61,7 +62,7 @@ export default function Dashboard(): ReactElement {
       {accelPrompt && (
         <Modal
           title="Choose acceleration"
-          width={560}
+          width={600}
           onClose={() => setAccelPrompt(false)}
           footer={
             <>
@@ -112,7 +113,11 @@ export default function Dashboard(): ReactElement {
               install WHPX from the Dashboard tile.
             </p>
           )}
-          <label className="mt-4 flex items-center gap-2 text-xs" style={{ color: 'var(--a64-muted)' }}>
+          <p className="mt-3 text-xs" style={{ color: 'var(--a64-muted)' }}>
+            Setup will start Windows with {useWhpx ? 'WHPX' : 'TCG'}. The choice is saved as the default for this PC and
+            can be changed later in Settings.
+          </p>
+          <label className="mt-3 flex items-center gap-2 text-xs" style={{ color: 'var(--a64-muted)' }}>
             <input type="checkbox" checked={dontAsk} onChange={(e) => setDontAsk(e.target.checked)} />
             Don&apos;t ask again this session (use the saved choice; change it in Settings)
           </label>

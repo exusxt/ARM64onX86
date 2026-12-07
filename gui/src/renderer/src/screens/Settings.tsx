@@ -14,11 +14,18 @@ export default function SettingsScreen(): ReactElement {
   const [update, setUpdate] = useState<UpdateStatus | null>(null)
   const [checkingUpdate, setCheckingUpdate] = useState(false)
 
+  // The checkbox always mirrors the stored value; the effect copies it back on
+  // every refresh, so a failed save cannot leave a checked box behind.
+  useEffect(() => {
+    if (config) {
+      setWhpxEnabled(config.whpxEnabled)
+    }
+  }, [config?.whpxEnabled])
+
   useEffect(() => {
     if (config) {
       setQemuPath(config.qemuPath)
       setDefaultVmDir(config.defaultVmDir)
-      setWhpxEnabled(config.whpxEnabled)
       setLoaded(true)
     }
   }, [config])
@@ -37,7 +44,7 @@ export default function SettingsScreen(): ReactElement {
     }
   }
 
-  async function save(): Promise<void> {
+  async function save(whpxOverride?: boolean): Promise<void> {
     const next: AppConfig = {
       qemuPath: qemuPath?.trim() || null,
       defaultVmDir: defaultVmDir.trim() || (config?.defaultVmDir ?? ''),
@@ -45,7 +52,9 @@ export default function SettingsScreen(): ReactElement {
       win11IsoPath: config?.win11IsoPath ?? null,
       downloadPaths: config?.downloadPaths ?? {},
       qemuBuild: config?.qemuBuild ?? null,
-      whpxEnabled
+      whpxEnabled: whpxOverride ?? whpxEnabled,
+      whpxBuild: config?.whpxBuild ?? null,
+      qemuWhpxUnsupported: config?.qemuWhpxUnsupported ?? null
     }
     setBusy(true)
     try {
@@ -117,16 +126,24 @@ export default function SettingsScreen(): ReactElement {
             className="mt-0.5"
             checked={whpxEnabled}
             onChange={(e) => {
-              setWhpxEnabled(e.target.checked)
-              void save()
+              // Apply right away: a checkbox that only moves on "Save" reads as
+              // broken, and the value was saved before the state came back.
+              const next = e.target.checked
+              setWhpxEnabled(next)
+              void save(next)
             }}
           />
           <span>
             <span className="font-medium">Use WHPX (Windows Hypervisor Platform)</span>
             <span className="mt-0.5 block text-xs" style={{ color: 'var(--a64-muted)' }}>
               {whpxEnabled
-                ? 'VMs are started with WHPX. Automatic setup asks again unless you opted out, and the Dashboard tile installs the feature.'
-                : 'VMs are started with TCG (multi-threaded). WHPX cannot virtualise an ARM64 guest on an x86 PC, so this stays off unless you ask for it.'}
+                ? 'VMs with Acceleration "Auto" start with WHPX. Two things must be right: the Windows feature and a QEMU build compiled with WHPX - the Dashboard tile reports both.'
+                : 'VMs with Acceleration "Auto" start with TCG (multi-threaded). WHPX virtualises x86 guests natively but usually cannot run an ARM64 guest on an x86 PC, so it stays off unless you ask for it.'}
+            </span>
+            <span className="mt-1 block text-xs" style={{ color: host?.whpx?.qemuSupportsWhpx ? 'var(--a64-good)' : 'var(--a64-warn)' }}>
+              {host?.whpx?.qemuSupportsWhpx
+                ? 'The installed QEMU was built with WHPX.'
+                : 'The installed QEMU was built without WHPX - install a WHPX-enabled build from the Dashboard tile.'}
             </span>
           </span>
         </label>

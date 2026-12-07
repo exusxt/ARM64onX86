@@ -38,6 +38,21 @@ moved again. The list below is what is still open.
   `config.whpxEnabled`, and `effectiveAccel()` turns a VM's `auto` into the
   chosen accelerator, so turning the switch off also takes VMs created earlier
   off a nested-hypervisor path. VM rows show which accelerator they will use.
+- **WHPX is reported truthfully, and its QEMU build can be installed from the app.**
+  Every Windows ships `WinHvPlatform.dll`, so the DLLs never proved the feature
+  existed and the tile offered to *uninstall* something nobody had installed; only
+  DISM (elevated) can tell. A second, independent requirement is the QEMU binary:
+  `qemu-system-aarch64 -accel help` lists its accelerators instantly. The tile now
+  reports both, and when the binary lacks WHPX it offers `Install WHPX-enabled
+  QEMU` (the qemu.weilnetz.de installer, downloaded and run silently) or a file
+  the user picked. The official Windows installers are built with WHPX; a
+  hand-built one is checked for the `WinHvPlatform` shim it links.
+- **The WHPX switches stick.** The Settings checkbox saves the moment it is
+  clicked (it used to save an empty form before the state came back, so it never
+  stayed checked), and the setup prompt shows only the accelerator that will
+  really run - TCG means TCG. VM rows and the form resolve *Auto* through the
+  same helper as `effectiveAccel()`, so no screen guesses on its own.
+
 
 ## Still missing
 
@@ -51,7 +66,8 @@ moved again. The list below is what is still open.
 2. **Self-elevation for WHPX.** The Dashboard button explains that administrator
    rights are needed but cannot raise a UAC prompt itself; running the app
    elevated (or shipping a scheduled-task/COM shim for `dism`) would make it one
-   click.
+   click. Until then an unelevated app reports the feature as *unknown* instead
+   of guessing.
 3. **Disk interface.** The default stays `usb-storage`; switching to virtio-blk
    after the drivers are installed is not implemented (a wrong switch makes an
    installed VM unbootable).

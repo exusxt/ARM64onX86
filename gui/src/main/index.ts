@@ -4,7 +4,7 @@
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import { createWriteStream, existsSync, mkdirSync, statSync, type WriteStream } from 'node:fs'
 import { copyFile, readFile, mkdir } from 'node:fs/promises'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import type { AppConfig, ComponentCheck, DownloadEvent, DownloadJobId, HostInfo, LogEntry, OpResult, RunningVm, SetupEvent, StartResult, UpdateStatus, VmConfig, VmRuntimeEvent, VncInput, WhpxResult } from '../shared/types'
 import { Store, defaultVm, ensureCredentials } from './vms'
 import {
@@ -20,17 +20,17 @@ import {
   gatherHostInfo,
   inspectBootArch,
   noteDetection,
+  qemuSearchPaths,
   runQemuVersion,
   setDetectionLog,
-  whpxAvailable,
   type QemuRun
 } from './qemu'
-import { DownloadManager, qemuBuildFromName, type ResolveResult } from './downloads'
+import { DownloadManager, QEMU_WHPX_LISTING, installQemuSilent, qemuBuildFromName, type ResolveResult } from './downloads'
 import { checkForUpdates, currentUpdateStatus, initUpdater, installUpdate } from './updater'
 import { DEFAULT_IMAGE_INDEX, GUEST_TOOLS_PORT, buildUnattendedPackage, readIsoRootFiles } from './unattend'
 import { MOUNT_SCRIPT, MOUNT_SCRIPT_FILENAME, writeMountScript, GuestFileServer, writeInstallGuestToolsScript, INSTALL_GUEST_TOOLS_FILENAME, type SaveScriptResult, type GuestToolsPrepareResult } from './tools'
 import { VncBridge } from './vncBridge'
-import { setWhpxEnabled } from './whpx'
+import { installFingerprint, isWhpxBuildFile, setWhpxEnabled, whpxBuildCheck, writeInstallMemo } from './whpx'
 
 let mainWindow: BrowserWindow | null = null
 let store: Store | null = null
@@ -418,7 +418,7 @@ async function startVmById(id: string): Promise<StartResult> {
   }
   // QEMU aborts with "invalid accelerator whpx" when its build has no WHPX, but
   // the Windows APIs existing made the app offer it. Say what to change instead.
-  if (effectiveAccel(vm, cfg.whpxEnabled) === 'whpx' && !(await whpxAvailable(det.qemuPath))) {
+  if (effectiveAccel(vm, cfg.whpxEnabled) === 'whpx' && !(await whpxBuildCheck(det.qemuPath))) {
     return fail(
       'This QEMU build has no WHPX support, so hardware acceleration cannot be used. Edit the VM and set Acceleration to TCG, or install a QEMU build with WHPX.'
     )
@@ -536,10 +536,24 @@ function registerIpc(): void {
   })
 
   // QEMU / host detection.
-  ipcMain.handle('qemu:detect', (): Promise<HostInfo> => gatherHostInfo(store!.loadConfig()))
+  ipcMain.handle('qemu:detect', async (): Promise<HostInfo> => {
+    const cfg = store!.loadConfig()
+    const info = await gatherHostInfo(cfg, downloads?.downloadsDir() ?? null)
+    // The installed build answered for itself: remember when it cannot do WHPX,
+    // and forget that once the binaries were replaced.
+    const fp = info.qemuPath ? installFingerprint(dirname(info.qemuPath)) : null
+    if (fp) {
+      const stale = fp !== cfg.qemuWhpxUnsupported
+      if (!info.whpx.qemuSupportsWhpx && stale) store!.saveConfig({ ...cfg, qemuWhpxUnsupported: fp })
+      else if (info.whpx.qemuSupportsWhpx && cfg.qemuWhpxUnsupported) store!.saveConfig({ ...cfg, qemuWhpxUnsupported: null })
+    }
+    return info
+  })
 
   // Windows hypervisor platform: the optional Windows feature behind
   // '-accel whpx'. Both directions need administrator rights and a restart.
+  // Downloads (or takes) a WHPX-enabled QEMU and installs it.
+  ipcMain.handle('whpx:qemuBuild', (_e, source: 'download' | 'file'): Promise<WhpxResult> => installWhpxBuild(source))
   ipcMain.handle('whpx:install', (): Promise<WhpxResult> => setWhpx('enable'))
   ipcMain.handle('whpx:uninstall', (): Promise<WhpxResult> => setWhpx('disable'))
 
@@ -910,3 +924,94 @@ app.on('before-quit', () => {
   guestFileServer.stop()
   logStream?.end()
 })
+/** Asks the user for a QEMU installer (.exe). */
+async function pickInstallerFile(): Promise<string | null> {
+  const options: Electron.OpenDialogOptions = {
+    title: 'Choose the WHPX-enabled QEMU installer',
+    properties: ['openFile'],
+    filters: [{ name: 'QEMU installer', extensions: ['exe'] }]
+  }
+  const result = mainWindow ? await dialog.showOpenDialog(mainWindow, options) : await dialog.showOpenDialog(options)
+  if (result.canceled || result.filePaths.length === 0) return null
+  return result.filePaths[0]
+}
+
+/** Where the detection looks for QEMU, in order. */
+function findInstalledQemu(): string | null {
+  for (const p of qemuSearchPaths(null)) {
+    if (existsSync(p)) return p
+  }
+  return null
+}
+/** Records 'this installed QEMU has no WHPX support' so the tile keeps its advice. */
+export function rememberWhpxUnsupported(): void {
+  if (!store || !downloads) return
+  const cfg = store.loadConfig()
+  const qemuPath = cfg.qemuPath ?? findInstalledQemu()
+  const fp = qemuPath ? installFingerprint(dirname(qemuPath)) : null
+  if (fp && fp !== cfg.qemuWhpxUnsupported) store.saveConfig({ ...cfg, qemuWhpxUnsupported: fp })
+}
+
+/** Forgets the 'no WHPX support' verdict, e.g. after a build was installed. */
+function forgetWhpxUnsupported(): void {
+  if (!store) return
+  const cfg = store.loadConfig()
+  if (cfg.qemuWhpxUnsupported) store.saveConfig({ ...cfg, qemuWhpxUnsupported: null })
+}
+
+/**
+ * Runs a WHPX-enabled QEMU installer: either the one the user picked, or a fresh
+ * download from qemu.weilnetz.de, whose daily builds are built with WHPX even
+ * though the plain 'qemu-w64-setup' packages are not.
+ */
+async function installWhpxBuild(source: 'file' | 'download'): Promise<WhpxResult> {
+  if (!store || !downloads) return { ok: false, message: 'The app is still starting up.', rebootRequired: false }
+  const running = manager?.running() ?? []
+  if (running.length > 0) {
+    return {
+      ok: false,
+      message: 'Stop the running virtual machine(s) first: replacing QEMU while a VM runs ends it.',
+      rebootRequired: false
+    }
+  }
+  let installer: string | null = null
+  if (source === 'file') {
+    const picked = await pickInstallerFile()
+    if (!picked) return { ok: false, message: 'No installer selected.', rebootRequired: false }
+    if (!isWhpxBuildFile(picked)) {
+      return {
+        ok: false,
+        message:
+          'That installer does not carry a WHPX-enabled QEMU. Download the WHPX build from qemu.weilnetz.de/w64/ (the daily builds), then pick that file.',
+        rebootRequired: false
+      }
+    }
+    installer = picked
+  } else {
+    // The daily listing is what carries WHPX builds.
+    downloads.setQemuInstaller(QEMU_WHPX_LISTING)
+    emitSetup({ phase: 'qemu', message: 'Downloading a WHPX-enabled QEMU build…', progress: null, vmId: null })
+    const res = await runDownloadJob('qemu', { forceInstall: true })
+    if (!res.ok) {
+      downloads.setQemuInstaller(null)
+      return { ok: false, message: res.message, rebootRequired: false }
+    }
+    installer = downloads.jobInfo('qemu')?.destPath ?? null
+  }
+  if (!installer) return { ok: false, message: 'The installer could not be located.', rebootRequired: false }
+  const install = await installQemuSilent(installer)
+  if (!install.ok) return { ok: false, message: install.message, rebootRequired: false }
+  forgetWhpxUnsupported()
+  // Remember the verdict for the new binaries, so the tile reports the build.
+  const cfg = store.loadConfig()
+  const built = isWhpxBuildFile(installer)
+  const fresh = await detectQemu(null)
+  if (fresh.qemuPath) writeInstallMemo(dirname(fresh.qemuPath), installFingerprint(dirname(fresh.qemuPath)), built)
+  store.saveConfig({ ...cfg, whpxBuild: installer, qemuPath: null, qemuWhpxUnsupported: null })
+  mainWindow?.webContents.send('host:changed')
+  return {
+    ok: true,
+    message: 'QEMU with WHPX support installed. Turn WHPX on in Settings to use it.',
+    rebootRequired: false
+  }
+}

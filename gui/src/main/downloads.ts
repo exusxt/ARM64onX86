@@ -20,6 +20,9 @@ import { getAnubisSession, headUrl } from './anubis'
 import { inspectBootArch } from './qemu'
 
 const QEMU_LISTING = 'https://qemu.weilnetz.de/w64/'
+
+/** The daily listing also carries the WHPX-enabled builds ('...-whpx.exe'). */
+export const QEMU_WHPX_LISTING = 'https://qemu.weilnetz.de/w64/2026/'
 const QEMU_SETUP_RE = /href="(qemu-w64-setup-(\d{8})\.exe)"/g
 const VIRTIO_WIN_ISO = 'https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso'
 /** Local file name of the QEMU guest tools installer. */
@@ -376,6 +379,8 @@ function fileBuildDate(path: string): string | null {
  */
 export class DownloadManager extends EventEmitter {
   private readonly dir: string
+  /** Installer URL the user chose instead of the official listing (WHPX build). */
+  qemuInstallerOverride: string | null = null
   private readonly jobs: Record<DownloadJobId, JobInfo> = {
     qemu: { id: 'qemu', title: JOB_TITLES.qemu, info: null, phase: 'idle', received: 0, total: 0, cancelled: false },
     win11: { id: 'win11', title: JOB_TITLES.win11, info: null, phase: 'idle', received: 0, total: 0, cancelled: false },
@@ -390,6 +395,13 @@ export class DownloadManager extends EventEmitter {
     super()
     this.dir = join(userData, 'downloads')
     mkdirSync(this.dir, { recursive: true })
+  }
+
+  /** Forgets a resolved installer so the next resolve uses the current choice. */
+  setQemuInstaller(url: string | null): void {
+    this.qemuInstallerOverride = url
+    const job = this.jobs.qemu
+    if (job.phase !== 'downloading' && job.phase !== 'installing') job.info = null
   }
 
   downloadsDir(): string {
@@ -805,10 +817,18 @@ export class DownloadManager extends EventEmitter {
       let fileName = ''
       let sizeBytes: number | null = null
       if (id === 'qemu') {
-        const r = await resolveQemuInstaller()
-        url = r.url
-        fileName = r.fileName
-        sizeBytes = r.sizeBytes
+        // A WHPX build picked by the user wins over the official listing.
+        const chosen = this.qemuInstallerOverride
+        if (chosen) {
+          url = chosen
+          fileName = chosen.split(/[\\/]/).pop() || 'qemu-setup.exe'
+          sizeBytes = null
+        } else {
+          const r = await resolveQemuInstaller()
+          url = r.url
+          fileName = r.fileName
+          sizeBytes = r.sizeBytes
+        }
       } else if (id === 'win11') {
         const r = await resolveWindows11Iso(locale)
         url = r.url
@@ -898,8 +918,9 @@ export class DownloadManager extends EventEmitter {
     // is not installed yet, install from the existing file instead of
     // claiming "done".
     if (id === 'qemu') {
+      const forced = opts?.forceInstall === true
       const fileFull = job.info.sizeBytes ? existingSize(job.info.destPath) >= job.info.sizeBytes : false
-      if (await this.isQemuInstalled() && job.info.sizeBytes === null) {
+      if (!forced && (await this.isQemuInstalled()) && job.info.sizeBytes === null) {
         // Installed and we cannot compare versions (vendor listing offline).
         job.phase = 'done'
         this.emitJob(job, 'QEMU is already installed.')
@@ -912,7 +933,7 @@ export class DownloadManager extends EventEmitter {
           this.emitJob(job, res.message)
           return res
         }
-      } else if (!opts?.forceInstall && (await this.isQemuInstalled())) {
+      } else if (!forced && (await this.isQemuInstalled())) {
         job.phase = 'done'
         job.received = job.total = job.info.sizeBytes ?? 0
         this.emitJob(job, 'QEMU is already installed.')

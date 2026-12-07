@@ -5,6 +5,7 @@ import { OS_PRESET_LABELS } from '../../../shared/types'
 import { Card, Pill, Spinner } from '../components/Ui'
 import { StartVmButton } from '../components/StartVmButton'
 import { useApp } from '../state'
+import { accelLabel } from '../shared/accel'
 import VmForm from './VmForm'
 
 export default function Vms(): ReactElement {
@@ -15,8 +16,7 @@ export default function Vms(): ReactElement {
   const runningIds = new Set(running.map((r) => r.id))
 
   // What QEMU will actually use: the app-wide WHPX switch decides 'auto'.
-  const accelLabel = (vm: VmConfig): string =>
-    vm.accel === 'tcg' ? 'TCG' : (config?.whpxEnabled ?? false) ? 'WHPX' : 'TCG'
+  const showAccel = (vm: VmConfig): string => accelLabel(vm.accel, config?.whpxEnabled ?? false)
 
   async function stop(vm: VmConfig): Promise<void> {
     setBusyId(vm.id)
@@ -95,7 +95,7 @@ export default function Vms(): ReactElement {
                       <span>{vm.cpus} CPUs</span>
                       <span>{vm.diskSizeGb} GB disk</span>
                       <span>{vm.display}</span>
-                      <span>{accelLabel(vm)}</span>
+                      <span>{showAccel(vm)}</span>
                       <span className="max-w-[420px] truncate" title={vm.diskPath}>
                         {vm.diskPath}
                       </span>
